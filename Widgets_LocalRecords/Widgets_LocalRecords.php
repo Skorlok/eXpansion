@@ -249,6 +249,10 @@ class Widgets_LocalRecords extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlu
     public function onRecordsLoaded($data)
     {
         self::$localrecords = $data;
+
+        if (self::$raceOn && $this->widget instanceof Widget) {
+            $this->updateLocalPanel();
+        }
     }
 
     public function onNewRecord($data)

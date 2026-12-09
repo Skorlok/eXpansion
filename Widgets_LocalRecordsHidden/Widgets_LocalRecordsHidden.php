@@ -216,6 +216,10 @@ class Widgets_LocalRecordsHidden extends \ManiaLivePlugins\eXpansion\Core\types\
     public function onRecordsLoaded($data)
     {
         self::$localrecords = $data;
+
+        if (self::$raceOn && $this->widget instanceof Widget) {
+            $this->updateLocalPanel();
+        }
     }
 
     public function onNewRecord($data)

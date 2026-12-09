@@ -6,8 +6,8 @@ use ManiaLivePlugins\eXpansion\Helpers\Formatting;
 use ManiaLive\Event\Dispatcher;
 use ManiaLive\Utilities\Time;
 use Maniaplanet\DedicatedServer\Structures\GameInfos;
+use ManiaLivePlugins\eXpansion\Core\Database\Database;
 use ManiaLivePlugins\eXpansion\Core\types\ExpPlugin;
-use ManiaLivePlugins\eXpansion\Helpers\ArrayOfObj;
 use ManiaLivePlugins\eXpansion\AdminGroups\AdminGroups;
 use ManiaLivePlugins\eXpansion\AdminGroups\Permission;
 use ManiaLivePlugins\eXpansion\Endurance\Events\Event as EnduroEvents;
@@ -37,9 +37,12 @@ class Endurance extends ExpPlugin implements EnduroListener
     /** @var Window */
     private $scoresWindow = null;
 
+    /** @var EnduranceDao */
+    private $dao;
+
 	public function eXpOnReady()
     {
-        $this->enableDatabase();
+        $this->dao = new EnduranceDao(Database::getConnection());
         $this->enableDedicatedEvents();
 		
         $this->registerManialinkCallback('showEnduroWindow');
@@ -66,11 +69,7 @@ class Endurance extends ExpPlugin implements EnduroListener
 		$this->connection->setModeScriptVariables(array('WarmupTimeNewMap' => $config->wustart*1000));
         unset($config);
 
-        $tableColumns = $this->db->execute('SHOW COLUMNS FROM `exp_players`;')->fetchArrayOfObject();
-
-        if (!ArrayOfObj::getObjbyPropValue($tableColumns, "Field", "EnduroPoints")) {
-            $this->db->execute('ALTER TABLE `exp_players` ADD `EnduroPoints` int(11) NOT NULL DEFAULT "0" AFTER `player_nation`;');
-        }
+        $this->dao->installSchema();
 
 		$cmd = AdminGroups::addAdminCommand("setrounds", $this, "chat_setrounds", Permission::GAME_SETTINGS);
         $cmd->setHelp("Change number of rounds per map in Endurance gamemode");
@@ -153,6 +152,7 @@ class Endurance extends ExpPlugin implements EnduroListener
 		$pos = 0;
 		$cp_pos = 0;
 		$cp_r = -1;
+		$round_points = array();
 		foreach ($scores as &$score) {
 			$cpscore = explode(":",$score);
 			$player_login = $cpscore[0];
@@ -163,8 +163,9 @@ class Endurance extends ExpPlugin implements EnduroListener
 					$this->lastcptime[$player_login] = 0;
 				} else {
 					$this->console('[plugin.records_eyepiece_enduro.php] Ignoring player login '.$player_login.' for invalid CPs! (no CP time registered)');
-					$nick = $this->db->execute('SELECT player_nickname FROM exp_players WHERE player_login = "' . $player_login . '";')->fetchArrayOfObject();
-					$this->eXpChatSendServerMessage('$z$s$FF0>> [$F00WARNING$FF0] $z$i$f00$iIgnoring player $z'. $nick[0]->player_nickname .'$z$i$f00$i for invalid CPs! (no CP time registered)', null);
+					$nicknames = $this->dao->getNicknames(array($player_login));
+					$nick = isset($nicknames[$player_login]) ? $nicknames[$player_login] : $player_login;
+					$this->eXpChatSendServerMessage('$z$s$FF0>> [$F00WARNING$FF0] $z$i$f00$iIgnoring player $z'. $nick .'$z$i$f00$i for invalid CPs! (no CP time registered)', null);
 					continue;
 				}
 			}
@@ -189,13 +190,16 @@ class Endurance extends ExpPlugin implements EnduroListener
 				}
 			}
 
-			$this->addPoints($player_login, $points);
+			$round_points[$player_login] = (isset($round_points[$player_login]) ? $round_points[$player_login] : 0) + $points;
 
 			if (isset($this->storage->players[$player_login]) || isset($this->storage->spectators[$player_login])) {
 				$this->eXpChatSendServerMessage('$z$s$FF0> [$F00INFO$FF0] $zEliminated at $FFF'. $this->ordinal($pos) .'$z place. CP: $FFF' . $cp . '$z ('. $this->ordinal($cp_pos) .').', $player_login);
 				$this->eXpChatSendServerMessage('$z$s$FF0> [$F00INFO$FF0] $zYou gained $FFF' . $points . '$z points.', $player_login);
 			}
 		}
+		unset($score);
+
+		$this->dao->addPoints($round_points);
 
 		if ($winner_time != 0) {
 			$this->eXpChatSendServerMessage('$z$s$FF0>> [$F00INFO$FF0] $zRound ended after $FFF' . Time::fromTM($winner_time) . '$z.', null);
@@ -222,30 +226,34 @@ class Endurance extends ExpPlugin implements EnduroListener
     public function getPoints()
     {
 	    self::$enduro_total_points = array();
-	    $scores = $this->db->execute('SELECT player_login,player_nickname,EnduroPoints FROM exp_players WHERE EnduroPoints > 0 ORDER BY EnduroPoints DESC;')->fetchArrayOfObject();
 
-        for ($i = 0; $i < count($scores); $i++) {
-            self::$enduro_total_points[$scores[$i]->player_login]['name'] = $scores[$i]->player_nickname;
-			self::$enduro_total_points[$scores[$i]->player_login]['points'] = $scores[$i]->EnduroPoints;
-        }
+	    foreach ($this->dao->getScores() as $row) {
+		    self::$enduro_total_points[$row['login']] = array('name' => $row['nickname'], 'points' => $row['points']);
+	    }
 
-        foreach ($this->lastcptime as $player_login => &$value) {
+	    $missing = array();
+	    foreach ($this->lastcptime as $player_login => $value) {
 		    if (!isset(self::$enduro_total_points[$player_login])) {
-                $nick = $this->db->execute('SELECT player_nickname FROM exp_players WHERE player_login = "' . $player_login . '";')->fetchArrayOfObject();
-                self::$enduro_total_points[$player_login]['name'] = $nick[0]->player_nickname;
-			    self::$enduro_total_points[$player_login]['points'] = 0;
+			    $missing[] = (string)$player_login;
 		    }
+	    }
+	    $nicknames = $this->dao->getNicknames($missing);
+	    foreach ($missing as $player_login) {
+		    self::$enduro_total_points[$player_login] = array(
+			    'name' => isset($nicknames[$player_login]) ? $nicknames[$player_login] : $player_login,
+			    'points' => 0,
+		    );
 	    }
     }
 
     public function addPoints($player_login, $points)
     {
-	    $this->db->execute('UPDATE exp_players SET EnduroPoints = EnduroPoints + ' . $points . ' WHERE player_login="' . $player_login . '"');
+	    $this->dao->addPoints(array($player_login => $points));
     }
 
     public function resetPoints()
     {
-	    $this->db->execute('UPDATE exp_players SET EnduroPoints = 0');
+	    $this->dao->resetPoints();
 
 	    self::$enduro_total_points = array();
 

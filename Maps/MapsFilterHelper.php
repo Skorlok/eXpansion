@@ -2,7 +2,7 @@
 
 namespace ManiaLivePlugins\eXpansion\Maps;
 
-use ManiaLive\Database\Connection;
+use ManiaLivePlugins\eXpansion\Core\Database\Database;
 use ManiaLivePlugins\eXpansion\Helpers\Storage;
 use ManiaLivePlugins\eXpansion\Helpers\ArrayOfObj;
 use ManiaLivePlugins\eXpansion\Helpers\Formatting;
@@ -31,7 +31,7 @@ class MapsFilterHelper
         "day" => "Day",                      // DATABASE: `exp_maps`.`challenge_mood` includes "Day"
         "sunset" => "Sunset",                // DATABASE: `exp_maps`.`challenge_mood` includes "Sunset"
         "night" => "Night",                  // DATABASE: `exp_maps`.`challenge_mood` includes "Night"
-        "behindlogin" => "Behind player",    // isset($map->localRecords[$login]) && DATABASE: $map->localRecords[$login] > `exp_records`.`record_score`
+        "behindlogin" => "Behind player",    // isset($map->localRecords[$login]) && $map->localRecords[$login] > record of the other player in the same list (LocalRecords::getPlayerScoresForAllMaps())
     );
 
     public static $availableSortModes = array(
@@ -48,14 +48,18 @@ class MapsFilterHelper
     /** @var MapSortMode[] */
     public static $playerSortModes = array();
 
+    /** @var MapsDao|null */
+    private static $dao = null;
+
     /**
      * Filters maps based on search term and sort mode.
      * 
      * @param string $login The login of the player requesting the filtered maps.
      * @param array $history The history of maps played on the server.
+     * @param int[] $targetScores uid => record of the player of the "behind player" filter, from the LocalRecords plugin.
      * @return array The filtered and sorted list of maps.
      */
-    public static function filterMaps($login, $history)
+    public static function filterMaps($login, $history, $targetScores = array())
     {
         /** @var Storage $storage */
         $storage = Storage::getInstance();
@@ -75,12 +79,12 @@ class MapsFilterHelper
             $needle = strtolower($searchTerm);
             foreach ($maps as $map) {
                 if ($searchField == "name" || $searchField == "author") {
-                    $field = ($searchField == "name") ? "strippedName" : "author";
+                    $field = ($searchField == "name") ? "name" : "author";
                     if (self::fuzzyMatch($needle, strtolower(Formatting::stripStyles($map->{$field})))) {
                         $filteredMaps[] = $map;
                     }
                 } else {
-                    if (self::fuzzyMatch($needle, strtolower(Formatting::stripStyles($map->strippedName))) ||
+                    if (self::fuzzyMatch($needle, strtolower(Formatting::stripStyles($map->name))) ||
                         self::fuzzyMatch($needle, strtolower(Formatting::stripStyles($map->author)))) {
                         $filteredMaps[] = $map;
                     }
@@ -100,31 +104,17 @@ class MapsFilterHelper
 
             $voteList = array();
             if ($searchFilter === 'voted' || $searchFilter === 'novote') {
-                $db = self::getDatabaseConnection();
-                $votes = $db->execute('SELECT * FROM exp_ratings WHERE login = "' . $login . '";')->fetchArrayOfObject();
-                foreach ($votes as $vote) {
-                    $voteList[$vote->uid] = true;
-                }
+                $voteList = self::getDao()->getRatedMaps($login);
             }
 
             $dbData = array();
             $dbFilters = array('noauthor', 'nosilver', 'nobronze', 'multilap', 'nomultilap', 'sunrise', 'day', 'sunset', 'night');
             if (in_array($searchFilter, $dbFilters)) {
-                $db = self::getDatabaseConnection();
-                $rows = $db->execute('SELECT challenge_uid, challenge_authorTime, challenge_silverTime, challenge_bronzeTime, challenge_lapRace, challenge_mood FROM exp_maps;')->fetchArrayOfObject();
-                foreach ($rows as $row) {
-                    $dbData[$row->challenge_uid] = $row;
+                $uids = array();
+                foreach ($filteredMaps as $map) {
+                    $uids[] = $map->uId;
                 }
-            }
-
-            $targetRecords = array();
-            if ($searchFilter === 'behindlogin' && !empty($sortMode->filterParam)) {
-                $db = self::getDatabaseConnection();
-                $targetLogin = $db->quote($sortMode->filterParam);
-                $rows = $db->execute('SELECT `record_challengeuid`, `record_score` FROM `exp_records` WHERE `record_playerlogin`=' . $targetLogin . ';')->fetchArrayOfObject();
-                foreach ($rows as $row) {
-                    $targetRecords[$row->record_challengeuid] = (int)$row->record_score;
-                }
+                $dbData = self::getDao()->getMapsInfo($uids);
             }
 
             $result = array();
@@ -176,32 +166,32 @@ class MapsFilterHelper
                         break;
                     case 'noauthor':
                         if (isset($map->localRecords[$login]) && isset($dbData[$map->uId])) {
-                            if ($map->localRecords[$login][1] > $dbData[$map->uId]->challenge_authorTime) {
+                            if ($map->localRecords[$login][1] > $dbData[$map->uId]['authorTime']) {
                                 $result[] = $map;
                             }
                         }
                         break;
                     case 'nosilver':
                         if (isset($map->localRecords[$login]) && isset($dbData[$map->uId])) {
-                            if ($map->localRecords[$login][1] > $dbData[$map->uId]->challenge_silverTime) {
+                            if ($map->localRecords[$login][1] > $dbData[$map->uId]['silverTime']) {
                                 $result[] = $map;
                             }
                         }
                         break;
                     case 'nobronze':
                         if (isset($map->localRecords[$login]) && isset($dbData[$map->uId])) {
-                            if ($map->localRecords[$login][1] > $dbData[$map->uId]->challenge_bronzeTime) {
+                            if ($map->localRecords[$login][1] > $dbData[$map->uId]['bronzeTime']) {
                                 $result[] = $map;
                             }
                         }
                         break;
                     case 'multilap':
-                        if (isset($dbData[$map->uId]) && $dbData[$map->uId]->challenge_lapRace == 1) {
+                        if (isset($dbData[$map->uId]) && $dbData[$map->uId]['lapRace']) {
                             $result[] = $map;
                         }
                         break;
                     case 'nomultilap':
-                        if (isset($dbData[$map->uId]) && $dbData[$map->uId]->challenge_lapRace == 0) {
+                        if (isset($dbData[$map->uId]) && !$dbData[$map->uId]['lapRace']) {
                             $result[] = $map;
                         }
                         break;
@@ -209,7 +199,7 @@ class MapsFilterHelper
                     case 'day':
                     case 'sunset':
                     case 'night':
-                        if (isset($dbData[$map->uId]) && stripos($dbData[$map->uId]->challenge_mood, $searchFilter) !== false) {
+                        if (isset($dbData[$map->uId]) && stripos($dbData[$map->uId]['mood'], $searchFilter) !== false) {
                             $result[] = $map;
                         }
                         break;
@@ -221,10 +211,10 @@ class MapsFilterHelper
                         if (!isset($map->localRecords[$login])) {
                             break;
                         }
-                        if (!isset($targetRecords[$map->uId])) {
+                        if (!isset($targetScores[$map->uId])) {
                             break;
                         }
-                        if ($map->localRecords[$login][1] > $targetRecords[$map->uId]) {
+                        if ($map->localRecords[$login][1] > $targetScores[$map->uId]) {
                             $result[] = $map;
                         }
                         break;
@@ -361,10 +351,12 @@ class MapsFilterHelper
         return false;
     }
 
-    private static function getDatabaseConnection()
-	{
-        /** @var \ManiaLive\Database\Config $config */
-		$config = \ManiaLive\Database\Config::getInstance();
-		return Connection::getConnection($config->host, $config->username, $config->password, $config->database, $config->type, $config->port);
-	}
+    private static function getDao()
+    {
+        if (self::$dao === null) {
+            self::$dao = new MapsDao(Database::getConnection());
+        }
+
+        return self::$dao;
+    }
 }

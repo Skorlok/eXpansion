@@ -48,9 +48,19 @@
     "php": ">=5.4",
     "ext-curl": "*",
     "ext-json": "*",
-    "skorlok/manialive-lib": "^1.0",
-    "skorlok/asynchronous-jobs": "^1.0"
+    "ext-mbstring": "*",
+    "ext-simplexml": "*",
+    "ext-xml": "*",
+    "skorlok/dedicated-server-api": "^1.0",
+    "skorlok/asynchronous-jobs": "^1.0",
+    "skorlok/manialive-lib": "^6.0"
   },
+  "suggest": {
+        "ext-mysqli": "One of ext-mysqli or ext-sqlite3 or ext-pgsql is required",
+        "ext-sqlite3": "One of ext-mysqli or ext-sqlite3 or ext-pgsql is required",
+        "ext-pgsql": "One of ext-mysqli or ext-sqlite3 or ext-pgsql is required",
+        "ext-com_dotnet": "Required on Windows"
+    },
   "autoload": {
     "psr-4": {
       "ManiaLivePlugins\\eXpansion\\": "."

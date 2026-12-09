@@ -26,9 +26,9 @@ use Maniaplanet\DedicatedServer\Structures\ServerOptions;
 class Core extends types\ExpPlugin
 {
 
-    const EXP_VERSION = "1.3.3";
+    const EXP_VERSION = "1.4.0";
 
-    const EXP_REQUIRE_MANIALIVE = "5.0";
+    const EXP_REQUIRE_MANIALIVE = "6.0";
 
     const EXP_REQUIRE_DEDIATED = "2014.7.24"; // replace dedicated 2013-7-30 to 2013.7.30
 

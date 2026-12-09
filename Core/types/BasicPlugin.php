@@ -17,6 +17,7 @@ namespace ManiaLivePlugins\eXpansion\Core\types {
     use ManiaLivePlugins\eXpansion\Core\ColorParser;
     use ManiaLivePlugins\eXpansion\Core\Config;
     use ManiaLivePlugins\eXpansion\Core\Core;
+    use ManiaLivePlugins\eXpansion\Core\Database\Database;
     use ManiaLivePlugins\eXpansion\Core\Events\GameSettingsEvent;
     use ManiaLivePlugins\eXpansion\Core\Events\GameSettingsEventListener;
     use ManiaLivePlugins\eXpansion\Core\Events\GlobalEvent;
@@ -124,9 +125,9 @@ namespace ManiaLivePlugins\eXpansion\Core\types {
             $this->setVersion(Core::EXP_VERSION);
             ErrorHandler::$server = $this->storage->serverLogin;
             try {
-                $this->enableDatabase();
+                Database::getConnection()->connect();
             } catch (Exception $e) {
-                $this->dumpException('There seems be a problem while establishing a MySQL connection.', $e);
+                $this->dumpException('There seems to be a problem while establishing the database connection.', $e);
                 exit(1);
             }
 
@@ -280,7 +281,7 @@ namespace ManiaLivePlugins\eXpansion\Core\types {
 
             //Recovering the billManager if need.
             if (self::$eXpBillManager == null) {
-                self::$eXpBillManager = new BillManager($this->connection, $this->db, $this);
+                self::$eXpBillManager = new BillManager($this->connection);
             }
 
             // to save resources disable triggering scriptmode events from all plugins automatically

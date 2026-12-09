@@ -2,6 +2,7 @@
 
 namespace ManiaLivePlugins\eXpansion\Statistics;
 
+use ManiaLivePlugins\eXpansion\Core\Database\Database;
 use ManiaLivePlugins\eXpansion\Gui\Formaters\Country;
 use ManiaLivePlugins\eXpansion\Gui\Formaters\DaysDiff;
 use ManiaLivePlugins\eXpansion\Gui\Formaters\LongDate;
@@ -14,8 +15,12 @@ class Statistics extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugin
     /** @var Window */
     protected $statsWindow = null;
 
+    /** @var StatisticsDao */
+    protected $dao;
+
     public function eXpOnLoad()
     {
+        $this->dao = new StatisticsDao(Database::getConnection());
         $this->enableDedicatedEvents(\ManiaLive\DedicatedApi\Callback\Event::ON_PLAYER_MANIALINK_PAGE_ANSWER);
 
         Menu::addMenuItem("Statistics", array("Statistics" => array(null, "exp:eXpansion.Statistics:showTopWinners")));
@@ -53,11 +58,10 @@ class Statistics extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugin
 
     public function chat_wins($login)
     {
-        $sql = 'SELECT player_wins FROM exp_players WHERE player_login LIKE "' . $login . '"';
-        $wins = $this->db->execute($sql)->fetchArrayOfObject();
+        $player = $this->dao->findPlayer($login);
 
         $message = '#player#You have #variable#%1$s#player# wins!';
-        $this->eXpChatSendServerMessage($message, $login, array($wins[0]->player_wins));
+        $this->eXpChatSendServerMessage($message, $login, array($player === null ? 0 : $player['player_wins']));
     }
 
     public function chat_laston($login, $params = null)
@@ -66,94 +70,77 @@ class Statistics extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugin
             $params = $login;
         }
 
-        $sql = 'SELECT player_updated FROM exp_players WHERE player_login LIKE "' . $params . '"';
-        $last_update = $this->db->execute($sql)->fetchArrayOfObject();
+        $player = $this->dao->findPlayer($params);
 
-        if (!isset($last_update[0]->player_updated)) {
+        if ($player === null) {
             $message = '#admin_error#There are no player with login #variable#%1$s#admin_error# on this server!';
             $this->eXpChatSendServerMessage($message, $login, array($params));
             return;
         }
 
-        $time = date('d/m/Y H:i:s', $last_update[0]->player_updated);
-        $nick = $this->db->execute('SELECT player_nickname FROM exp_players WHERE player_login = "' . $params . '";')->fetchArrayOfObject();
+        $time = date('d/m/Y H:i:s', (int)$player['player_updated']);
 
         $message = '#player#Player #variable#%s$s#player# was last online on: #variable#%s';
-        $this->eXpChatSendServerMessage($message, $login, array($nick[0]->player_nickname, $time));
+        $this->eXpChatSendServerMessage($message, $login, array($player['player_nickname'], $time));
     }
 
     public function showTopIncome($login)
     {
-        $sql = 'SELECT transaction_plugin as plugin, transaction_subject as subject, '
-            .'SUM(transaction_amount) as totalPlanets'
-            . ' FROM exp_planet_transaction'
-            . ' WHERE transaction_toLogin = ' . $this->db->quote($this->storage->serverLogin)
-            . ' GROUP BY transaction_plugin, transaction_subject'
-            . ' ORDER BY totalPlanets DESC'
-            . ' LIMIT 0, 1000';
+        $rows = $this->dao->getTopIncome($this->storage->serverLogin);
+        if ($rows === null) {
+            return;
+        }
 
         $this->showStats(
             $login,
             'Top Planet Incomes',
             array('source', 'Amount of Planets'),
-            array(null, 'subject', 'totalPlanets'),
+            array(null, 'subject', 'total_planets'),
             array(),
-            $this->getData($sql)
+            $rows
         );
     }
 
     public function showTopDonatorsTotal($login)
     {
-        $sql = 'SELECT transaction_fromLogin as login, player_nickname as nickname, '
-            .'SUM(transaction_amount) as totalPlanets'
-            . ' FROM exp_planet_transaction, exp_players'
-            . ' WHERE transaction_subject = \'server_donation\''
-            . ' AND transaction_fromLogin = player_login'
-            . ' GROUP BY transaction_fromLogin, player_nickname'
-            . ' ORDER BY totalPlanets DESC'
-            . ' LIMIT 0, 1000';
+        $rows = $this->dao->getTopDonatorsByAmount();
+        if ($rows === null) {
+            return;
+        }
 
         $this->showStats(
             $login,
             'Top Donators(Amount)',
             array('NickName', 'Amount of Planets'),
-            array(null, 'nickname', 'totalPlanets'),
+            array(null, 'nickname', 'total_planets'),
             array(),
-            $this->getData($sql)
+            $rows
         );
     }
 
     public function showTopDonators($login)
     {
-        $sql = 'SELECT transaction_fromLogin as login, player_nickname as nickname, '
-            .'SUM(transaction_amount) as totalPlanets'
-            . ' FROM exp_planet_transaction, exp_players'
-            . ' WHERE transaction_toLogin = ' . $this->db->quote($this->storage->serverLogin) . ''
-            . ' AND transaction_subject = \'server_donation\''
-            . ' AND transaction_fromLogin = player_login'
-            . ' GROUP BY transaction_fromLogin, player_nickname'
-            . ' ORDER BY totalPlanets DESC'
-            . ' LIMIT 0, 1000';
+        $rows = $this->dao->getTopDonatorsByAmount($this->storage->serverLogin);
+        if ($rows === null) {
+            return;
+        }
 
         $this->showStats(
             $login,
             'Top Server Donators(Amount)',
             array('NickName', 'Amount of Planets'),
-            array(null, 'nickname', 'totalPlanets'),
+            array(null, 'nickname', 'total_planets'),
             array(),
-            $this->getData($sql)
+            $rows
         );
     }
 
     public function showTopQDonatorsTotal($login)
     {
-        $sql = 'SELECT transaction_fromLogin as login, player_nickname as nickname, count(*) as nb'
-            . ' FROM exp_planet_transaction, exp_players'
-            . ' WHERE transaction_subject = \'server_donation\''
-            . ' AND transaction_fromLogin = player_login'
-            . ' GROUP BY transaction_fromLogin, player_nickname'
-            . ' ORDER BY nb DESC'
-            . ' LIMIT 0, 1000';
+        $rows = $this->dao->getTopDonatorsByCount();
+        if ($rows === null) {
+            return;
+        }
 
         $this->showStats(
             $login,
@@ -161,20 +148,16 @@ class Statistics extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugin
             array('NickName', 'nbDonation'),
             array(null, 'nickname', 'nb'),
             array(),
-            $this->getData($sql)
+            $rows
         );
     }
 
     public function showQTopDonators($login)
     {
-        $sql = 'SELECT transaction_fromLogin as login, player_nickname as nickname, count(*) as nb'
-            . ' FROM exp_planet_transaction, exp_players'
-            . ' WHERE transaction_toLogin = ' . $this->db->quote($this->storage->serverLogin) . ''
-            . ' AND transaction_subject = \'server_donation\''
-            . ' AND transaction_fromLogin = player_login'
-            . ' GROUP BY transaction_fromLogin, player_nickname'
-            . ' ORDER BY nb DESC'
-            . ' LIMIT 0, 1000';
+        $rows = $this->dao->getTopDonatorsByCount($this->storage->serverLogin);
+        if ($rows === null) {
+            return;
+        }
 
         $this->showStats(
             $login,
@@ -182,83 +165,57 @@ class Statistics extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugin
             array('NickName', 'nbDonation'),
             array(null, 'nickname', 'nb'),
             array(),
-            $this->getData($sql)
+            $rows
         );
     }
 
     public function showTopWinners($login)
     {
-        $sql = 'SELECT player_login as login, player_nickname as nickname, player_wins as wins'
-            . ' FROM exp_players'
-            . ' WHERE player_wins > 0'
-            . ' ORDER BY wins DESC'
-            . ' LIMIT 0, 1000';
-
         $this->showStats(
             $login,
             'Top Server Winners',
             array('NickName', 'nb Wins'),
             array(null, 'nickname', 'wins'),
             array(),
-            $this->getData($sql)
+            $this->dao->getTopWinners()
         );
     }
 
     public function showTopOnline($login)
     {
-        $sql = 'SELECT player_login as login, player_nickname as nickname, player_timeplayed as time'
-            . ' FROM exp_players'
-            . ' ORDER BY time DESC'
-            . ' LIMIT 0, 1000';
-
         $this->showStats(
             $login,
             'Top Online Time',
             array('NickName', 'Time Online'),
-            array(null, 'nickname', 'time'),
+            array(null, 'nickname', 'total_time'),
             array(null, null, LongDate::getInstance()),
-            $this->getData($sql)
+            $this->dao->getTopOnlineTime()
         );
     }
 
     public function showTopPlayTime($login)
     {
-        if (!$this->db->tableExists("exp_records")) {
+        $rows = $this->dao->getTopPlayTime();
+        if ($rows === null) {
             return;
         }
-
-        $sql = 'SELECT player_login as login, player_nickname as nickname, '
-            .'SUM(record_nbFinish * record_avgScore)/1000 as time'
-            . ' FROM exp_records, exp_players'
-            . ' WHERE record_playerlogin = player_login'
-            . '	AND record_nbFinish > 0'
-            . ' GROUP BY player_login, player_nickname'
-            . ' ORDER BY time DESC'
-            . ' LIMIT 0, 1000';
 
         $this->showStats(
             $login,
             'Top Play Time',
             array('NickName', 'Time Online'),
-            array(null, 'nickname', 'time'),
+            array(null, 'nickname', 'total_time'),
             array(null, null, LongDate::getInstance()),
-            $this->getData($sql)
+            $rows
         );
     }
 
     public function showTopTrackPlay($login)
     {
-        if (!$this->db->tableExists("exp_records")) {
+        $rows = $this->dao->getTopRecordCount();
+        if ($rows === null) {
             return;
         }
-
-        $sql = 'SELECT player_login as login, player_nickname as nickname, count(*) as nb'
-            . ' FROM exp_records, exp_players'
-            . ' WHERE record_playerlogin = player_login'
-            . ' GROUP BY player_login, player_nickname'
-            . ' HAVING count(*) > 0'
-            . ' ORDER BY nb DESC'
-            . ' LIMIT 0, 1000';
 
         $this->showStats(
             $login,
@@ -266,23 +223,16 @@ class Statistics extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugin
             array('NickName', 'nb Maps'),
             array(null, 'nickname', 'nb'),
             array(),
-            $this->getData($sql)
+            $rows
         );
     }
 
     public function showTopVoter($login)
     {
-        if (!$this->db->tableExists("exp_ratings")) {
+        $rows = $this->dao->getTopVoters();
+        if ($rows === null) {
             return;
         }
-
-        $sql = 'SELECT player_login as login, player_nickname as nickname, count(*) as nb'
-            . ' FROM exp_ratings, exp_players'
-            . ' WHERE login = player_login'
-            . ' GROUP BY player_login, player_nickname'
-            . ' HAVING count(*) > 0'
-            . ' ORDER BY nb DESC'
-            . ' LIMIT 0, 1000';
 
         $this->showStats(
             $login,
@@ -290,40 +240,28 @@ class Statistics extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugin
             array('NickName', 'nb Votes'),
             array(null, 'nickname', 'nb'),
             array(),
-            $this->getData($sql)
+            $rows
         );
     }
 
     public function showTopActive($login)
     {
-        $sql = "SELECT player_login as login, player_nickname as nickname, DATEDIFF('". date('Y-m-d H:i:s', time() - date('Z')) ."', FROM_UNIXTIME(`player_updated`)) AS `days`"
-            . ' FROM exp_players'
-            . ' ORDER BY days ASC'
-            . ' LIMIT 0, 1000';
-
         $this->showStats(
             $login,
             'Top Active Players',
             array('NickName', 'Last connection'),
             array(null, 'nickname', 'days'),
             array(null, null, DaysDiff::getInstance()),
-            $this->getData($sql)
+            $this->dao->getTopActive()
         );
     }
 
     public function showTopFinish($login)
     {
-        if (!$this->db->tableExists("exp_records")) {
+        $rows = $this->dao->getTopFinishes();
+        if ($rows === null) {
             return;
         }
-
-        $sql = 'SELECT player_login as login, player_nickname as nickname, SUM(record_nbFinish) as nb'
-            . ' FROM exp_records, exp_players'
-            . ' WHERE record_playerlogin = player_login'
-            . ' GROUP BY player_login, player_nickname'
-            . ' HAVING SUM(record_nbFinish) > 0'
-            . ' ORDER BY nb DESC'
-            . ' LIMIT 0, 1000';
 
         $this->showStats(
             $login,
@@ -331,23 +269,16 @@ class Statistics extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugin
             array('NickName', 'nb Finish'),
             array(null, 'nickname', 'nb'),
             array(),
-            $this->getData($sql)
+            $rows
         );
     }
 
     public function showTopFinishCountry($login)
     {
-        if (!$this->db->tableExists("exp_records")) {
+        $rows = $this->dao->getFinishesByNation();
+        if ($rows === null) {
             return;
         }
-
-        $sql = 'SELECT player_nation as nation, SUM(record_nbFinish) as nb'
-            . ' FROM exp_records, exp_players'
-            . ' WHERE record_playerlogin = player_login'
-            . ' GROUP BY player_nation'
-            . ' HAVING SUM(record_nbFinish) > 0'
-            . ' ORDER BY nb DESC'
-            . ' LIMIT 0, 1000';
 
         $this->showStats(
             $login,
@@ -355,62 +286,43 @@ class Statistics extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugin
             array('Country', 'nb Finish'),
             array(null, 'nation', 'nb'),
             array(null, Country::getInstance(), null),
-            $this->groupByCountry($this->getData($sql), 'nb')
+            $this->groupByCountry($rows, 'nb')
         );
     }
 
     public function showTopOnlineCountry($login)
     {
-        $sql = 'SELECT player_nation as nation, SUM(player_timeplayed) as time'
-            . ' FROM exp_players'
-            . ' GROUP BY player_nation'
-            . ' ORDER BY time DESC'
-            . ' LIMIT 0, 1000';
-
         $this->showStats(
             $login,
             'Country with top Online Time',
             array('Country', 'Time Online'),
-            array(null, 'nation', 'time'),
+            array(null, 'nation', 'total_time'),
             array(null, Country::getInstance(), LongDate::getInstance()),
-            $this->groupByCountry($this->getData($sql), 'time')
+            $this->groupByCountry($this->dao->getOnlineTimeByNation(), 'total_time')
         );
     }
 
     public function showTopWinnerCountry($login)
     {
-        $sql = 'SELECT player_nation as nation, SUM(player_wins) as nb'
-            . ' FROM exp_players'
-            . ' GROUP BY player_nation'
-            . ' HAVING SUM(player_wins) > 0'
-            . ' ORDER BY nb DESC'
-            . ' LIMIT 0, 1000';
-
         $this->showStats(
             $login,
             'Most winning country',
             array('Country', 'nb Players'),
             array(null, 'nation', 'nb'),
             array(null, Country::getInstance(), null),
-            $this->groupByCountry($this->getData($sql), 'nb')
+            $this->groupByCountry($this->dao->getWinsByNation(), 'nb')
         );
     }
 
     public function showTopCountry($login)
     {
-        $sql = 'SELECT player_nation as nation, COUNT(*) as nb'
-            . ' FROM exp_players'
-            . ' GROUP BY player_nation'
-            . ' ORDER BY nb DESC'
-            . ' LIMIT 0, 1000';
-
         $this->showStats(
             $login,
             'Country with most players',
             array('Country', 'nb Players'),
             array(null, 'nation', 'nb'),
             array(null, Country::getInstance(), null),
-            $this->groupByCountry($this->getData($sql), 'nb')
+            $this->groupByCountry($this->dao->getPlayersByNation(), 'nb')
         );
     }
 
@@ -489,26 +401,6 @@ class Statistics extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugin
         }
 
         return $sorted;
-    }
-
-    public function getData($sql)
-    {
-        $dbData = $this->db->execute($sql);
-
-        if ($dbData->recordCount() == 0) {
-            return array();
-        }
-
-
-        $i = 0;
-        $datas = array();
-        while ($data = $dbData->fetchArray()) {
-            $datas[$i] = $data;
-            array_unshift($datas[$i], $i + 1);
-            $i++;
-        }
-
-        return $datas;
     }
 
     public function eXpOnUnload()

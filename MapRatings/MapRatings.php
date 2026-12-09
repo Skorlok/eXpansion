@@ -2,6 +2,7 @@
 
 namespace ManiaLivePlugins\eXpansion\MapRatings;
 
+use ManiaLivePlugins\eXpansion\Core\Database\Database;
 use ManiaLivePlugins\eXpansion\Core\types\ExpPlugin;
 use ManiaLivePlugins\eXpansion\AdminGroups\AdminGroups;
 use ManiaLivePlugins\eXpansion\AdminGroups\Permission;
@@ -66,6 +67,9 @@ class MapRatings extends ExpPlugin
     /** @var Window */
     private $ratingsManagerWindow;
 
+    /** @var MapRatingsDao */
+    private $dao;
+
     public function eXpOnInit()
     {
         $this->config = Config::getInstance();
@@ -97,7 +101,7 @@ class MapRatings extends ExpPlugin
 
     public function eXpOnLoad()
     {
-        $this->enableDatabase();
+        $this->dao = new MapRatingsDao(Database::getConnection());
         $this->enableDedicatedEvents();
         $this->msg_rating_mx = eXpGetMessage('#rating#Map Approval Rating: #variable#%2$s#rating# (#variable#%3$s #rating#votes), MX: #variable#%4$s#rating# (#variable#%5$s #rating#votes).  Your Rating: #variable#%6$s#rating# / #variable#5');
         $this->msg_rating_only_mx = eXpGetMessage('#rating#Map Approval Rating: not been rated yet, MX: #variable#%2$s#rating# (#variable#%3$s #rating#votes)');
@@ -109,24 +113,7 @@ class MapRatings extends ExpPlugin
         $this->msg_noRating = eXpGetMessage('#rating# $iMap has not been rated yet!');
 
 
-        if (!$this->db->tableExists("exp_ratings")) {
-            $this->db->execute(
-                'CREATE TABLE IF NOT EXISTS `exp_ratings` (
-                  `id` int(11) NOT NULL AUTO_INCREMENT,
-                  `uid` text NOT NULL,
-                  `login` varchar(255) NOT NULL,
-                  `rating` int(11) NOT NULL,
-                  PRIMARY KEY (`id`)
-                ) ENGINE=MyISAM DEFAULT CHARSET=utf8 AUTO_INCREMENT=1;'
-            );
-        }
-
-        $database = $this->db->execute("DESCRIBE `exp_ratings`")->fetchArrayOfObject();
-
-        if ($database[1]->Type == 'text') {
-            $this->db->execute("ALTER TABLE `exp_ratings` CHANGE COLUMN `uid` `uid` VARCHAR(27) NOT NULL ;");
-            $this->db->execute("CREATE INDEX `uid`  ON `exp_ratings` (uid, rating) COMMENT '' ALGORITHM DEFAULT LOCK DEFAULT");
-        }
+        $this->dao->installSchema();
 
         $cmd = $this->registerChatCommand("---", "vote_moinsmoinsmoins", 0, true);
         $cmd->help = '/---';
@@ -351,10 +338,9 @@ class MapRatings extends ExpPlugin
 
     public function getRatings()
     {
-        $ratings = $this->db->execute("SELECT uid, avg(rating) AS rating, COUNT(rating) AS ratingTotal FROM exp_ratings GROUP BY uid;")->fetchArrayOfObject();
         $out = array();
-        foreach ($ratings as $rating) {
-            $out[$rating->uid] = new Structures\Rating($rating->rating, $rating->ratingTotal, $rating->uid);
+        foreach ($this->dao->getAverages() as $uid => $average) {
+            $out[$uid] = new Structures\Rating($average['rating'], $average['total'], $uid);
         }
 
         return $out;
@@ -365,36 +351,28 @@ class MapRatings extends ExpPlugin
      */
     public function affectAllRatings()
     {
-        $uids = "";
         $mapsByUid = array();
         foreach ($this->storage->maps as $map) {
-            $uids .= $this->db->quote($map->uId) . ",";
             $mapsByUid[$map->uId] = $map;
         }
-        $uids = trim($uids, ",");
 
-        $ratings = $this->db->execute("SELECT uid, avg(rating) AS rating, COUNT(rating) AS ratingTotal FROM exp_ratings WHERE uid IN (" . $uids . ") GROUP BY uid;")->fetchArrayOfObject();
-
-        foreach ($ratings as $rating) {
-            $mapsByUid[$rating->uid]->mapRating = new Structures\Rating($rating->rating, $rating->ratingTotal, $rating->uid);
+        foreach ($this->dao->getAverages(array_keys($mapsByUid)) as $uid => $average) {
+            if (isset($mapsByUid[$uid])) {
+                $mapsByUid[$uid]->mapRating = new Structures\Rating($average['rating'], $average['total'], $uid);
+            }
         }
     }
 
     public function getPlayersRatingsForAllMaps($login)
     {
-        $uids = "";
         $mapsByUid = array();
         foreach ($this->storage->maps as $map) {
-            $uids .= $this->db->quote($map->uId) . ",";
             $mapsByUid[$map->uId] = $map;
         }
-        $uids = trim($uids, ",");
 
-        $ratings = $this->db->execute("SELECT uid, rating FROM exp_ratings WHERE uid IN (" . $uids . ") AND login = " . $this->db->quote($login) . ";")->fetchArrayOfObject();
-
-        foreach ($ratings as $rating) {
-            if (isset($mapsByUid[$rating->uid]->mapRating)) {
-                $mapsByUid[$rating->uid]->mapRating->playerVotes[$login] = $rating->rating;
+        foreach ($this->dao->getPlayerRatings($login, array_keys($mapsByUid)) as $uid => $rating) {
+            if (isset($mapsByUid[$uid]->mapRating)) {
+                $mapsByUid[$uid]->mapRating->playerVotes[$login] = $rating;
             }
         }
     }
@@ -415,10 +393,8 @@ class MapRatings extends ExpPlugin
             }
         }
 
-        $ratings = $this->db->execute("SELECT login, rating FROM exp_ratings WHERE `uid` = " . $this->db->quote($uId) . ";")->fetchArrayOfAssoc();
-
         $out = array();
-        foreach ($ratings as $data) {
+        foreach ($this->dao->getMapVotes($uId) as $data) {
             $vote = PlayerVote::fromArray($data);
             $out[$vote->login] = $vote;
         }
@@ -428,10 +404,10 @@ class MapRatings extends ExpPlugin
 
     public function reload()
     {
-        $database = $this->db->execute("SELECT avg(rating) AS rating, COUNT(rating) AS ratingTotal" . " FROM exp_ratings  WHERE `uid`=" . $this->db->quote($this->storage->currentMap->uId) . ";")->fetchObject();
-        
-        $this->rating = $database->rating;
-        $this->ratingTotal = $database->ratingTotal;
+        $average = $this->dao->getMapAverage($this->storage->currentMap->uId);
+
+        $this->rating = $average['rating'];
+        $this->ratingTotal = $average['total'];
         $this->oldRatings = $this->getVotesForMap($this->storage->currentMap->uId);
     }
 
@@ -443,28 +419,13 @@ class MapRatings extends ExpPlugin
                 return;
             }
 
-            $sqlInsert = "INSERT INTO exp_ratings (`uid`, `login`, `rating`  ) VALUES ";
-            $loginList = "";
-            $i = 0;
-            foreach ($this->pendingRatings as $login => $rating) {
-                if ($i != 0) {
-                    $sqlInsert .= ", ";
-                }
-                $i++;
-                $sqlInsert .= "(" . $this->db->quote($this->storage->currentMap->uId) . "," . $this->db->quote($login) . "," . $this->db->quote($rating) . ")";
-                $loginList .= $this->db->quote($login) . ",";
-            }
-            $loginList = rtrim($loginList, ",");
-
-            $this->db->execute("DELETE FROM exp_ratings " . " WHERE `uid`= " . $this->db->quote($this->storage->currentMap->uId) . " AND `login` IN (" . $loginList . ")");
-
-            $this->db->execute($sqlInsert);
+            $this->dao->saveVotes($this->storage->currentMap->uId, $this->pendingRatings);
             $this->pendingRatings = array();
 
-            $data = $this->db->execute("SELECT avg(rating) AS rating, COUNT(rating) AS ratingTotal" . " FROM exp_ratings  WHERE `uid`=" . $this->db->quote($this->storage->currentMap->uId) . ";")->fetchObject();
+            $average = $this->dao->getMapAverage($this->storage->currentMap->uId);
             foreach ($this->storage->maps as $map) {
                 if ($map->uId == $this->storage->currentMap->uId) {
-                    $map->mapRating = new Structures\Rating($data->rating, $data->ratingTotal, $this->storage->currentMap->uId);
+                    $map->mapRating = new Structures\Rating($average['rating'], $average['total'], $this->storage->currentMap->uId);
                     break;
                 }
             }
@@ -608,11 +569,9 @@ class MapRatings extends ExpPlugin
                     return;
                 }
                 if ($playerRating === null) {
-                    $query = $this->db->execute("SELECT rating AS playerRating FROM exp_ratings WHERE `uid`=" . $this->db->quote($this->storage->currentMap->uId) . " AND `login`=" . $this->db->quote($login) . ";")->fetchObject();
-                    if (!$query || !isset($query->playerRating)) {
+                    $playerRating = $this->dao->getPlayerRating($this->storage->currentMap->uId, $login);
+                    if ($playerRating === null) {
                         $playerRating = '-';
-                    } else {
-                        $playerRating = $query->playerRating;
                     }
                 }
 
@@ -653,11 +612,9 @@ class MapRatings extends ExpPlugin
                     return;
                 }
                 if ($playerRating === null) {
-                    $query = $this->db->execute("SELECT rating AS playerRating FROM exp_ratings WHERE `uid`=" . $this->db->quote($this->storage->currentMap->uId) . " AND `login`=" . $this->db->quote($login) . ";")->fetchObject();
-                    if (!$query || !isset($query->playerRating)) {
+                    $playerRating = $this->dao->getPlayerRating($this->storage->currentMap->uId, $login);
+                    if ($playerRating === null) {
                         $playerRating = '-';
-                    } else {
-                        $playerRating = $query->playerRating;
                     }
                 }
 

@@ -7,10 +7,13 @@ use ManiaLivePlugins\eXpansion\AdminGroups\AdminGroups;
 use ManiaLivePlugins\eXpansion\AdminGroups\Permission;
 use ManiaLivePlugins\eXpansion\Core\types\ExpPlugin;
 use ManiaLivePlugins\eXpansion\Core\Core;
+use ManiaLivePlugins\eXpansion\Core\Database\Database as DatabaseLayer;
 use ManiaLivePlugins\eXpansion\Gui\Gui;
 use ManiaLivePlugins\eXpansion\Gui\ManiaLink\Window;
 use ManiaLivePlugins\eXpansion\Helpers\ArrayOfObj;
 use ManiaLivePlugins\eXpansion\Helpers\Formatting;
+use ManiaLivePlugins\eXpansion\Helpers\GBXChallMapFetcher;
+use ManiaLivePlugins\eXpansion\Helpers\Helper;
 use Maniaplanet\DedicatedServer\Structures\GameInfos;
 use ManiaLivePlugins\eXpansion\Database\Structures\DbPlayer;
 
@@ -23,6 +26,9 @@ class Database extends ExpPlugin
 {
     private $config;
     private $updateServerChallengesPending = false;
+
+    /** @var DatabaseDao */
+    private $dao;
 
     /** @var Window */
     private $maintainanceWindow;
@@ -39,14 +45,14 @@ class Database extends ExpPlugin
     {
         parent::eXpOnLoad();
         try {
-            $this->enableDatabase();
+            $this->dao = new DatabaseDao(DatabaseLayer::getConnection());
+            $this->dao->installSchema();
         } catch (\Exception $e) {
-            $this->dumpException("There seems be a problem while establishing a MySQL connection.", $e);
+            $this->dumpException("There seems be a problem while establishing the database connection.", $e);
             die();
         }
         $this->enableDedicatedEvents();
         $this->enableTickerEvent();
-        $this->initCreateTables();
 
         foreach ($this->storage->players as $login => $player) { // get players
             $this->onPlayerConnect($login, false);
@@ -82,7 +88,7 @@ class Database extends ExpPlugin
         $this->registerManialinkCallback('maintainanceBackup', true);
         $this->registerManialinkCallback('restoreFile', false, true);
         $this->registerManialinkCallback('deleteFile', false, true);
-        $this->registerManialinkCallback('exportToSql', true);
+        $this->registerManialinkCallback('createBackup', true);
     }
 
     public function onSettingsChanged(\ManiaLivePlugins\eXpansion\Core\types\config\Variable $var)
@@ -110,10 +116,12 @@ class Database extends ExpPlugin
                     return;
                 }
 
-                $date = date("Y-m-d_H-i");
-                $this->exportToSql(null, array("filename" => $this->storage->serverLogin . "_" . $date));
+                $name = $this->storage->serverLogin . "_" . date("Y-m-d_H-i");
+                if (!$this->createBackup(null, array("filename" => $name))) {
+                    return;
+                }
 
-                $params[time()] = $this->storage->serverLogin . "_" . $date . ".sql";
+                $params[time()] = $name . ".json";
 
                 $retention = intval($this->config->backupRetention);
                 if ($retention < 1) {
@@ -138,38 +146,20 @@ class Database extends ExpPlugin
 
     public function onPlayerConnect($login, $isSpec)
     {
-        $g = "SELECT * FROM `exp_players` WHERE `player_login` = " . $this->db->quote($login) . ";";
-        $query = $this->db->execute($g);
+        $row = $this->dao->getPlayer($login);
         // get player data
         $time = \time();
         $player = $this->storage->getPlayerObject($login);
-        $this->storage->getPlayerObject($login)->lastTimeUpdate = $time;
+        $player->lastTimeUpdate = $time;
 
-        if ($query->recordCount() == 0) {
-            $q = "INSERT INTO `exp_players`
-                    (`player_login`,`player_nickname`, `player_updated`, `player_ip`, `player_nation`, `player_wins`, `player_timeplayed`)
-                    VALUES (" . $this->db->quote($player->login) . ",
-                            " . $this->db->quote($player->nickName) . ",
-                            " . $this->db->quote($time) . ",
-                            " . $this->db->quote($player->iPAddress) . ",
-                            " . $this->db->quote($player->path) . ",
-                            0,
-                            0
-                            )";
-            $this->db->execute($q);
+        if ($row === null) {
+            $this->dao->insertPlayer($player->login, $player->nickName, $time, $player->iPAddress, $player->path);
 
             $dbPlayer = new DbPlayer($player->login, 0, $time, 0);
         } else {
-            $q = "UPDATE `exp_players` SET
-                `player_nickname` = " . $this->db->quote($player->nickName) . ",
-                `player_updated` = " . $this->db->quote($time) . ",
-                `player_ip` =  " . $this->db->quote($player->iPAddress) . "
-             WHERE `player_login` = " . $this->db->quote($login) . ";";
-            $this->db->execute($q);
+            $this->dao->updatePlayerConnection($login, $player->nickName, $time, $player->iPAddress, $player->path);
 
-            $query = $query->fetchObject();
-
-            $dbPlayer = new DbPlayer($player->login, $query->player_timeplayed, $time, $query->player_wins);
+            $dbPlayer = new DbPlayer($player->login, $row->player_timeplayed, $time, $row->player_wins);
         }
         $this->storage->dbPlayers[$login] = $dbPlayer;
     }
@@ -201,6 +191,45 @@ class Database extends ExpPlugin
         $this->updateServerChallengesPending = true;
     }
 
+    public function onBeginMap($map, $warmUp, $matchContinuation)
+    {
+        $current = $this->storage->currentMap;
+        if (!$this->storage->isRelay && $current->lapRace && $current->nbCheckpoints > 0) {
+            $this->dao->updateMapLaps($current->uId, $current->nbLaps, $current->nbCheckpoints);
+        }
+    }
+
+    /**
+     * @param \Maniaplanet\DedicatedServer\Structures\Map[] $mapsByUid
+     */
+    private function updateMapsLaps(array $mapsByUid)
+    {
+        try {
+            $uids = $this->dao->getLapMapsWithoutLaps(array_keys($mapsByUid));
+        } catch (\Exception $e) {
+            $this->dumpException("Error while reading the laps of the maps", $e);
+            return;
+        }
+
+        $directory = rtrim(Helper::getPaths()->getDefaultMapPath(), '/\\') . DIRECTORY_SEPARATOR;
+        foreach ($uids as $uid) {
+            if (!isset($mapsByUid[$uid]) || !is_file($directory . $mapsByUid[$uid]->fileName)) {
+                continue;
+            }
+
+            try {
+                $gbx = new GBXChallMapFetcher(true, false, false);
+                $gbx->processFile($directory . $mapsByUid[$uid]->fileName);
+            } catch (\Exception $e) {
+                continue;
+            }
+
+            if ($gbx->nbLaps > 0 && $gbx->nbChecks > 0) {
+                $this->dao->updateMapLaps($uid, $gbx->nbLaps, $gbx->nbChecks);
+            }
+        }
+    }
+
     public function updatePlayTime($player)
     {
         $time = time();
@@ -208,9 +237,7 @@ class Database extends ExpPlugin
             return;
 
         if (isset($player->lastTimeUpdate)) {
-            $playtime = $time - $player->lastTimeUpdate;
-            $q = "UPDATE `exp_players` SET `player_timeplayed` = (`player_timeplayed` + $playtime) WHERE `player_login` = " . $this->db->quote($player->login) . ";";
-            $this->db->execute($q);
+            $this->dao->addPlayTime($player->login, $time - $player->lastTimeUpdate);
         }
         $player->lastTimeUpdate = $time;
     }
@@ -222,31 +249,28 @@ class Database extends ExpPlugin
             return;
         }
         //get database challenges
-        $uids = "";
         $mapsByUid = array();
         foreach ($this->storage->maps as $map) {
-            $uids .= $this->db->quote($map->uId) . ",";
             $mapsByUid[$map->uId] = $map;
 
             if (!isset($map->strippedName)) {
                 $map->strippedName = Formatting::stripStyles($map->name);
             }
         }
-        $uids = trim($uids, ",");
-        $g = "SELECT * FROM `exp_maps`  WHERE challenge_uid IN ($uids);";
 
-        try{
-            $query = $this->db->execute($g);
+        $allMapsByUid = $mapsByUid;
+
+        try {
+            $addTimes = $this->dao->getMapAddTimes(array_keys($mapsByUid));
         } catch (\Exception $e) {
             $this->dumpException("Error while updating server challenges", $e);
             return;
         }
 
-
-        while ($data = $query->fetchObject()) {
-            if (isset($mapsByUid[$data->challenge_uid])) {
-                $mapsByUid[$data->challenge_uid]->addTime = $data->challenge_addtime;
-                unset($mapsByUid[$data->challenge_uid]);
+        foreach ($addTimes as $uid => $addTime) {
+            if (isset($mapsByUid[$uid])) {
+                $mapsByUid[$uid]->addTime = $addTime;
+                unset($mapsByUid[$uid]);
             }
         }
 
@@ -265,6 +289,12 @@ class Database extends ExpPlugin
             }
             $this->console("Done adding maps to database: " . $inserted . " / " . $count . ".");
         }
+
+        $current = $this->storage->currentMap;
+        if ($current && $current->lapRace && $current->nbCheckpoints > 0) {
+            $this->dao->updateMapLaps($current->uId, $current->nbLaps, $current->nbCheckpoints);
+        }
+        $this->updateMapsLaps($allMapsByUid);
     }
 
     public function insertMap($data)
@@ -277,190 +307,28 @@ class Database extends ExpPlugin
             }
         }
 
-        $q = "INSERT INTO `exp_maps` (`challenge_uid`,
-                                    `challenge_name`,
-                                    `challenge_nameStripped`,
-                                    `challenge_file`,
-                                    `challenge_author`,
-                                    `challenge_environment`,
-                                    `challenge_mood`,
-                                    `challenge_bronzeTime`,
-                                    `challenge_silverTime`,
-                                    `challenge_goldTime`,
-                                    `challenge_authorTime`,
-                                    `challenge_copperPrice`,
-                                    `challenge_lapRace`,
-                                    `challenge_nbLaps`,
-                                    `challenge_nbCheckpoints`,
-                                    `challenge_addtime`)
-                                VALUES (" . $this->db->quote($data->uId) . ",
-                                " . $this->db->quote($data->name) . ",
-                                " . $this->db->quote(StringFormatting::stripStyles($data->name)) . ",
-                                " . $this->db->quote($data->fileName) . ",
-                                " . $this->db->quote($data->author) . ",
-                                " . $this->db->quote($data->environnement) . ",
-                                " . $this->db->quote($data->mood) . ",
-                                " . $this->db->quote($data->bronzeTime) . ",
-                                " . $this->db->quote($data->silverTime) . ",
-                                " . $this->db->quote($data->goldTime) . ",
-                                " . $this->db->quote($data->authorTime) . ",
-                                " . $this->db->quote($data->copperPrice) . ",
-                                " . $this->db->quote($data->lapRace ? 1 : 0) . ",
-                                " . $this->db->quote($data->nbLaps) . ",
-                                " . $this->db->quote($data->nbCheckpoints) . ",
-                                " . $this->db->quote(time()) . ")";
-        $this->db->execute($q);
+        $this->dao->insertMap($data, StringFormatting::stripStyles($data->name), time());
     }
 
-    public function initCreateTables()
-    {
-        if (!$this->db->tableExists('exp_players')) {
-            $this->createPlayersTable();
-        }
-
-        $playerDB = $this->db->execute("DESCRIBE `exp_players`")->fetchArrayOfObject();
-
-        if ($playerDB[5]->Type != 'int(12)') {
-            $q = "ALTER TABLE `exp_players` CHANGE `player_timeplayed` `player_timeplayed` INT( 12 ) NOT NULL DEFAULT '0';";
-            $this->db->execute($q);
-        }
-        if ($playerDB[3]->Type != 'int(12)') {
-            $q = "ALTER TABLE `exp_players` CHANGE `player_updated` `player_updated` INT( 12 ) NOT NULL DEFAULT '0';";
-            $this->db->execute($q);
-        }
-
-        if (count($playerDB) > 8) {
-            $sql = "ALTER TABLE exp_players
-                DROP COLUMN player_onlinerights,
-                DROP COLUMN player_nicknameStripped;";
-            $this->db->execute($sql);
-        }
-
-
-        if (!$this->db->tableExists('exp_maps')) {
-            $this->createMapTable();
-        }
-
-        $mapsDB = $this->db->execute("DESCRIBE `exp_maps`")->fetchArrayOfObject();
-
-        if (!$mapsDB[1]->Key) {
-            $this->db->execute('ALTER TABLE exp_maps ADD KEY(challenge_uid);');
-        }
-
-        if (count($mapsDB) > 18) {
-            $sql = "ALTER TABLE exp_maps
-                DROP COLUMN mx_trackID,
-                DROP COLUMN mx_userID,
-                DROP COLUMN mx_username,
-                DROP COLUMN mx_uploadedAt,
-                DROP COLUMN mx_updatedAt,
-                DROP COLUMN mx_typeName,
-                DROP COLUMN mx_mapType,
-                DROP COLUMN mx_titlePack,
-                DROP COLUMN mx_styleName,
-                DROP COLUMN mx_displayCost,
-                DROP COLUMN mx_modName,
-                DROP COLUMN mx_lightMap,
-                DROP COLUMN mx_exeVersion,
-                DROP COLUMN mx_exeBuild,
-                DROP COLUMN mx_environmentName,
-                DROP COLUMN mx_vehicleName,
-                DROP COLUMN mx_unlimiterRequired,
-                DROP COLUMN mx_routeName,
-                DROP COLUMN mx_lengthName,
-                DROP COLUMN mx_laps,
-                DROP COLUMN mx_difficultyName,
-                DROP COLUMN mx_replayTypeName,
-                DROP COLUMN mx_replayWRID,
-                DROP COLUMN mx_replayWRTime,
-                DROP COLUMN mx_replayWRUserID,
-                DROP COLUMN mx_replayWRUsername,
-                DROP COLUMN mx_ratingVoteCount,
-                DROP COLUMN mx_ratingVoteAverage,
-                DROP COLUMN mx_replayCount,
-                DROP COLUMN mx_trackValue,
-                DROP COLUMN mx_comments,
-                DROP COLUMN mx_commentsCount,
-                DROP COLUMN mx_awardCount,
-                DROP COLUMN mx_hasScreenshot,
-                DROP COLUMN mx_hasThumbnail;";
-            $this->db->execute($sql);
-        }
-
-        if (count($mapsDB) > 17) {
-            $sql = "ALTER TABLE exp_maps DROP COLUMN challenge_addedby;";
-            $this->db->execute($sql);
-        }
-    }
-
-    public function createPlayersTable()
-    {
-        $q = "CREATE TABLE IF NOT EXISTS `exp_players` (
-                `player_login` varchar(50) NOT NULL,
-                `player_nickname` varchar(100) NOT NULL,
-                `player_updated` mediumint(9) NOT NULL DEFAULT '0',
-                `player_wins` mediumint(9) NOT NULL DEFAULT '0',
-                `player_timeplayed` mediumint(9) NOT NULL DEFAULT '0',
-                `player_ip` varchar(50),
-                `player_nation` varchar(100),
-                PRIMARY KEY (`player_login`)
-            ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci ENGINE=MyISAM;";
-        $this->db->execute($q);
-    }
-
-    public function createMapTable()
-    {
-        $q = "CREATE TABLE IF NOT EXISTS `exp_maps` (
-                `challenge_id` MEDIUMINT( 5 ) NOT NULL AUTO_INCREMENT PRIMARY KEY ,
-                `challenge_uid` VARCHAR( 27 ) NOT NULL ,
-                `challenge_name` VARCHAR( 300 ) NOT NULL ,
-                `challenge_nameStripped` VARCHAR( 100 ) NOT NULL ,
-                `challenge_file` VARCHAR( 200 ) NOT NULL ,
-                `challenge_author` VARCHAR( 30 ) NOT NULL ,
-                `challenge_environment` VARCHAR( 15 ) NOT NULL,
-                `challenge_mood` VARCHAR( 50 ) NOT NULL,
-                `challenge_bronzeTime` INT( 10 ) NOT NULL,
-                `challenge_silverTime` INT( 10 ) NOT NULL,
-                `challenge_goldTime` INT( 10 ) NOT NULL,
-                `challenge_authorTime` INT( 10 ) NOT NULL,
-                `challenge_copperPrice` INT( 10 ) NOT NULL,
-                `challenge_lapRace` INT( 3 ) NOT NULL,
-                `challenge_nbLaps` INT( 3 ) NOT NULL,
-                `challenge_nbCheckpoints` INTEGER( 3 ) NOT NULL,
-                `challenge_addtime` INT(9)
-                ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci ENGINE = MYISAM ;";
-        $this->db->execute($q);
-    }
-
+    /**
+     * @param string $login
+     *
+     * @return DbPlayer|\stdClass|null
+     */
     public function getPlayer($login)
     {
         if (isset($this->storage->dbPlayers[$login])) {
             return $this->storage->dbPlayers[$login];
         }
 
-        $g = "SELECT * FROM `exp_players` WHERE `player_login` = " . $this->db->quote($login) . ";";
-
-        $query = $this->db->execute($g);
-
-        if ($query->recordCount() == 0) {
-            return null;
-        } else {
-            $player = $query->fetchObject();
-
-            return $player;
-        }
+        return $this->dao->getPlayer($login);
     }
 
     public function incrementWins($player)
     {
-        $q = "UPDATE `exp_players` SET `player_wins` = (`player_wins` + 1) WHERE `player_login` = " . $this->db->quote($player->login) . ";";
-        $this->db->execute($q);
+        $this->dao->incrementWins($player->login);
         if ($this->config->showWins) {
-            $q = "SELECT `player_wins` FROM `exp_players` WHERE `player_login` = " . $this->db->quote($player->login) . ";";
-            $query = $this->db->execute($q);
-
-            $data = $query->fetchObject();
-            $w = $data->player_wins;
+            $w = $this->dao->getWins($player->login);
 
             $msg_pub = eXpGetMessage('#rank#Congratulations to #variable#%1$s#rank# for their #variable#%2$s#rank# win!');
             $msg_self = eXpGetMessage('#rank#Congratulations for your #variable#%1$s#rank# win!');
@@ -500,18 +368,33 @@ class Database extends ExpPlugin
         if (!AdminGroups::hasPermission($login, Permission::SERVER_DATABASE)) {
             return;
         }
-        /** @var \ManiaLive\Database\Config $dbConfig */
-        $dbConfig = \ManiaLive\Database\Config::getInstance();
-        $rows     = $this->db->execute("SHOW TABLES in `" . $dbConfig->database . "`;")->fetchArrayOfRow();
-        $tables   = array();
-        foreach ($rows as $row) {
+        $tables = array();
+        foreach ($this->dao->getTables() as $table) {
             $tables[] = array(
-                'name' => $row[0],
-                'text' => $this->maintainanceWindow->handleSpecialChars($row[0]),
+                'name' => $table,
+                'text' => $this->maintainanceWindow->handleSpecialChars($table),
             );
         }
         $this->maintainanceWindow->setParam("tables", $tables);
         $this->maintainanceWindow->show($login);
+    }
+
+    /**
+     * @param array $params
+     *
+     * @return string[]
+     */
+    private function getCheckedTables($params)
+    {
+        $existing = $this->dao->getTables();
+        $tables = array();
+        foreach ($params as $key => $value) {
+            if (strpos($key, 'cb_') === 0 && $value == '1' && in_array(strtolower(substr($key, 3)), $existing, true)) {
+                $tables[] = substr($key, 3);
+            }
+        }
+
+        return $tables;
     }
 
     public function maintainanceRepair($login, $params = array())
@@ -519,15 +402,18 @@ class Database extends ExpPlugin
         if (!AdminGroups::hasPermission($login, Permission::SERVER_DATABASE)) {
             return;
         }
-        foreach ($params as $key => $value) {
-            if (strpos($key, 'cb_') === 0 && $value == '1') {
-                $tableName = substr($key, 3);
-                $status    = $this->db->execute("REPAIR TABLE " . $tableName . ";")->fetchObject();
-                $this->connection->chatSendServerMessage(
-                    "Table " . $status->Table . " repaired with " . $status->Msg_type . ":" . $status->Msg_text,
-                    $login
-                );
+        foreach ($this->getCheckedTables($params) as $tableName) {
+            try {
+                $status = $this->dao->repairTable($tableName);
+            } catch (\Exception $e) {
+                $this->connection->chatSendServerMessage("Error while repairing table " . $tableName . ": " . $e->getMessage(), $login);
+                continue;
             }
+            if ($status === null) {
+                $this->connection->chatSendServerMessage("Repairing tables is only available on MySQL and MariaDB.", $login);
+                return;
+            }
+            $this->connection->chatSendServerMessage("Table " . $tableName . " repaired with " . $status, $login);
         }
     }
 
@@ -536,15 +422,14 @@ class Database extends ExpPlugin
         if (!AdminGroups::hasPermission($login, Permission::SERVER_DATABASE)) {
             return;
         }
-        foreach ($params as $key => $value) {
-            if (strpos($key, 'cb_') === 0 && $value == '1') {
-                $tableName = substr($key, 3);
-                $status    = $this->db->execute("OPTIMIZE TABLE `" . $tableName . "`;")->fetchObject();
-                $this->connection->chatSendServerMessage(
-                    "Table " . $status->Table . " Optimized with " . $status->Msg_type . ":" . $status->Msg_text,
-                    $login
-                );
+        foreach ($this->getCheckedTables($params) as $tableName) {
+            try {
+                $status = $this->dao->optimizeTable($tableName);
+            } catch (\Exception $e) {
+                $this->connection->chatSendServerMessage("Error while optimizing table " . $tableName . ": " . $e->getMessage(), $login);
+                continue;
             }
+            $this->connection->chatSendServerMessage("Table " . $tableName . " Optimized with " . $status, $login);
         }
     }
 
@@ -553,15 +438,14 @@ class Database extends ExpPlugin
         if (!AdminGroups::hasPermission($login, Permission::SERVER_DATABASE)) {
             return;
         }
-        foreach ($params as $key => $value) {
-            if (strpos($key, 'cb_') === 0 && $value == '1') {
-                $tableName = substr($key, 3);
-                $this->db->execute("TRUNCATE TABLE " . $tableName . ";");
-                $this->connection->chatSendServerMessage(
-                    'Table \'$0d0' . $tableName . '$fff\' contents is now $d00CLEARED$fff!',
-                    $login
-                );
+        foreach ($this->getCheckedTables($params) as $tableName) {
+            try {
+                $this->dao->truncateTable($tableName);
+            } catch (\Exception $e) {
+                $this->connection->chatSendServerMessage("Error while clearing table " . $tableName . ": " . $e->getMessage(), $login);
+                continue;
             }
+            $this->connection->chatSendServerMessage('Table \'$0d0' . $tableName . '$fff\' contents is now $d00CLEARED$fff!', $login);
         }
     }
 
@@ -599,13 +483,15 @@ class Database extends ExpPlugin
             }
         }
 
-        $files = glob("./backup/*.sql");
+        $files = scandir("./backup");
 
         $items = array();
         $data  = array();
         $i     = 0;
-        foreach ($files as $file) {
-            $name      = basename($file);
+        foreach ($files === false ? array() : $files as $name) {
+            if (!preg_match('/^[^.].*\.(json|sql)$/i', $name)) {
+                continue;
+            }
             $items[$i] = array(Gui::fixString($name));
             $data[$i]  = array(
                 -1,
@@ -633,26 +519,17 @@ class Database extends ExpPlugin
             return;
         }
 
-        $tempLine = '';
-        $lines    = file($path);
-        foreach ($lines as $line) {
-            if (substr($line, 0, 2) == '--' || $line == '') {
-                continue;
-            }
-
-            $tempLine .= $line;
-            if (substr(trim($line), -1, 1) == ';') {
-                try {
-                    $this->db->execute($tempLine);
-                } catch (\Exception $e) {
-                    $this->connection->chatSendServerMessage("Error while restoring file: " . $e->getMessage(), $login);
-                    return;
-                }
-                $tempLine = '';
-            }
+        try {
+            $warnings = $this->dao->restoreBackup($path);
+        } catch (\Exception $e) {
+            $this->notify($login, "Error while restoring " . basename($path) . ": " . $e->getMessage());
+            return;
         }
 
-        $this->connection->chatSendServerMessage("Backup restored successfully.", $login);
+        $this->notify($login, "Backup restored successfully.");
+        foreach ($warnings as $warning) {
+            $this->notify($login, $warning);
+        }
     }
 
     public function deleteFile($login, $file)
@@ -670,87 +547,78 @@ class Database extends ExpPlugin
         $this->showBackupRestore($login);
     }
 
-    public function exportToSql($login, $inputboxes = "")
+    /**
+     * @param string|null $login
+     * @param array $inputboxes
+     *
+     * @return bool
+     */
+    public function createBackup($login, $inputboxes = array())
     {
         if ($login !== null && !AdminGroups::hasPermission($login, Permission::SERVER_DATABASE)) {
             return false;
         }
 
         if (empty($inputboxes['filename'])) {
-            if ($login !== null) {
-                $this->connection->chatSendServerMessage("No backup filename given, canceling backup!", $login);
-            }
+            $this->notify($login, "No backup filename given, canceling backup!");
             return false;
         }
 
         if (!is_dir("./backup")) {
             if (!mkdir("./backup", 0777)) {
-                if ($login !== null) {
-                    $this->connection->chatSendServerMessage("Error while creating backup folder", $login);
-                }
+                $this->notify($login, "Error while creating backup folder");
                 return false;
             }
         }
 
-        $fileName = "./backup/" . $inputboxes['filename'] . ".sql";
+        $name = ltrim(preg_replace('/[^A-Za-z0-9_.-]+/', '_', (string)$inputboxes['filename']), '.');
+        if ($name === '') {
+            $this->notify($login, "Invalid backup filename, canceling backup!");
+            return false;
+        }
+        $fileName = "./backup/" . $name . ".json";
 
         if (file_exists($fileName)) {
-            if ($login !== null) {
-                $this->connection->chatSendServerMessage("Backup file already exists, canceling backup!", $login);
-            }
+            $this->notify($login, "Backup file already exists, canceling backup!");
             return false;
         }
 
-        $fileHandler = fopen($fileName, "wb");
-        if ($login !== null) {
-            $this->connection->chatSendServerMessage("Creating database backup...", $login);
+        $fileHandler = @fopen($fileName, "wb");
+        if ($fileHandler === false) {
+            $this->notify($login, "Unable to create the backup file " . $fileName);
+            return false;
+        }
+        $this->notify($login, "Creating database backup...");
+
+        try {
+            $this->dao->writeBackup($fileHandler);
+            fclose($fileHandler);
+        } catch (\Exception $e) {
+            fclose($fileHandler);
+            unlink($fileName);
+            $this->notify($login, "Error while creating the backup: " . $e->getMessage());
+            return false;
         }
 
-        /** @var \ManiaLive\Database\Config $dbconfig */
-        $dbconfig = \ManiaLive\Database\Config::getInstance();
-        $dbName = $dbconfig->database;
-
-        $tables = $this->db->execute('SHOW TABLES in `' . $dbName . '`;')->fetchArrayOfRow();
-
-        foreach ($tables as $table) {
-            $create = $this->db->execute('SHOW CREATE TABLE `' . $table[0] . '`;')->fetchAssoc();
-
-            if (fwrite($fileHandler, "-- --------------------------------------------------------\n\n") === false) {
-                throw new \Exception("Writting to file failed!", 4);
-            }
-            if (fwrite($fileHandler, "--\n-- Table structure for table `" . $table[0] . "`\n--\n\n") === false) {
-                throw new \Exception("Writting to file failed!", 4);
-            }
-            if (fwrite($fileHandler, "DROP TABLE IF EXISTS `" . $table[0] . "`;\n\n") === false) {
-                throw new \Exception("Writting to file failed!", 4);
-            }
-            if (fwrite($fileHandler, $create['Create Table'] . ";\n\n") === false) {
-                throw new \Exception("Writting to file failed!", 4);
-            }
-            if (fwrite($fileHandler, "--\n-- Dumping data for table `" . $table[0] . "`\n--\n\n") === false) {
-                throw new \Exception("Writting to file failed!", 4);
-            }
-            
-            $data = $this->db->execute("SELECT * FROM `" . $table[0] . "`;")->fetchArrayOfRow();
-            foreach ($data as $row) {
-                $vals = array();
-                foreach ($row as $val) {
-                    $vals[] = is_null($val) ? "NULL" : $this->db->quote($val);
-                }
-                if (fwrite($fileHandler, "INSERT INTO `" . $table[0] . "` VALUES(" . implode(", ", $vals) . ");\n") === false) {
-                    throw new \Exception("Writting to file failed!", 4);
-                }
-            }
-            if (fwrite($fileHandler, "\n") === false) {
-                throw new \Exception("Writting to file failed!", 4);
-            }
-        }
-
-        fclose($fileHandler);
-
+        $this->notify($login, "Backup Complete!");
         if ($login !== null) {
-            $this->connection->chatSendServerMessage("Backup Complete!", $login);
             $this->showBackupRestore($login);
+        }
+
+        return true;
+    }
+
+    /**
+     * @param string|null $login
+     * @param string $message
+     */
+    private function notify($login, $message)
+    {
+        $message = preg_replace('/\s+/', ' ', trim($message));
+        if ($login === null) {
+            $this->console($message);
+        } else {
+            $this->connection->chatSendServerMessage($message, $login);
         }
     }
 }

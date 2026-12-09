@@ -107,12 +107,12 @@ class SM_PlatformScores extends LocalBase
 
     protected function getDbOrderCriteria()
     {
-        return '`record_score` DESC, `record_date` ASC ';
+        return 'record_score DESC, record_date ASC';
     }
 
-    public function getNbOfLaps()
+    protected function getLapsSetting()
     {
-        return 1;
+        return -1;
     }
 
     protected function array_sort($array, $on, $order = SORT_DESC)

@@ -40,13 +40,6 @@ class LocalRecords extends LocalBase
     {
         //Checking for valid time
         if ($timeOrScore > 0) {
-            
-            //If laps mode we need to ignore. Laps has it's own end map event(end finish lap)
-            //Laps mode has it own on Player finish event
-            if (self::eXpGetCurrentCompatibilityGameMode() == GameInfos::GAMEMODE_LAPS && !$this->config->lapsModeCountAllLaps) {
-                return;
-            }
-
             $time = microtime(true);
             //We add the record to the buffer
             $checkpoints = $this->storage->getPlayerCheckpoints($login);
@@ -55,7 +48,7 @@ class LocalRecords extends LocalBase
                 return;
             }
             if ($timeOrScore < 8388608) {
-                $this->addRecord($login, $timeOrScore, $checkpoints);
+                $this->addRecordOfLaps($login, $timeOrScore, $checkpoints);
             }
 
             $this->debug("#### NEW RANK IN : " . (microtime(true) - $time) . "s BAD?");
@@ -71,7 +64,8 @@ class LocalRecords extends LocalBase
      */
     public function onPlayerFinishLap($player, $time, $checkpoints, $nbLap)
     {
-        if ((($this->config->lapsModeCountAllLaps && self::eXpGetCurrentCompatibilityGameMode() == GameInfos::GAMEMODE_LAPS) || $this->storage->getCleanGamemodeName() == "endurocup") && $time > 0 && $time < 8388608) {
+        $continuousLaps = self::eXpGetCurrentCompatibilityGameMode() == GameInfos::GAMEMODE_LAPS && $this->getNbOfLaps() === -1;
+        if (($continuousLaps || $this->storage->getCleanGamemodeName() == "endurocup") && $time > 0 && $time < 8388608) {
 
             // if normal map, don't trigger the event for first lap :)
             if ($this->storage->currentMap->nbLaps == 0) {
@@ -79,9 +73,24 @@ class LocalRecords extends LocalBase
                 return;
             }
 
-            $this->addRecord($player->login, $time, $checkpoints);
+            $this->addRecordOfLaps($player->login, $time, $checkpoints);
         }
         parent::onPlayerFinishLap($player, $time, $checkpoints, $nbLap);
+    }
+
+    public function eXpOnReady()
+    {
+        parent::eXpOnReady();
+
+        $this->enableScriptEvents("Maniaplanet.StartRound_Start");
+    }
+
+    public function eXpOnModeScriptCallback($callback, $array)
+    {
+        // on pourrait le mettre dans LocalBase, mais les autres plugins ont tous des getLapsSetting() à -1, donc seulement utile ici
+        if ($callback == "Maniaplanet.StartRound_Start") {
+            $this->checkLapsSetting();
+        }
     }
 
     /**
@@ -164,53 +173,33 @@ class LocalRecords extends LocalBase
      */
     protected function getDbOrderCriteria()
     {
-        return '`record_score` ASC, `record_date` ASC ';
+        return 'record_score ASC, record_date ASC';
     }
 
     /**
-     * getNbOfLaps()
-     * Helper function, gets number of laps.
-     *
-     * @return int $laps
+     * @return int
      */
-    public function getNbOfLaps()
+    protected function getLapsSetting()
     {
-        if ($this->storage->currentMap->lapRace) {
-
-            $scriptSettings = $this->connection->getModeScriptSettings();
-            
-            if (isset($scriptSettings['S_ForceLapsNb']) && $scriptSettings['S_ForceLapsNb'] > 0) {
-
-                if (self::eXpGetCurrentCompatibilityGameMode() == GameInfos::GAMEMODE_LAPS && $this->config->lapsModeCountAllLaps) {
-                    return 1;
-                }
-
-                return ($scriptSettings['S_ForceLapsNb']);
-            } else {
-                $gamemode = self::eXpGetCurrentCompatibilityGameMode();
-
-                if ($gamemode == GameInfos::GAMEMODE_LAPS) {
-                    if ($this->config->lapsModeCountAllLaps) {
-                        return 1;
-                    } else {
-                        return ($this->storage->currentMap->nbLaps);
-                    }
-                }
-
-                if ($this->storage->getCleanGamemodeName() == "endurocup") {
-                    return 1; // Endurance is consired as cup so let this above Cup check
-                }
-
-                if ($gamemode == GameInfos::GAMEMODE_ROUNDS || $gamemode == GameInfos::GAMEMODE_CUP || $gamemode == GameInfos::GAMEMODE_TEAM) {
-                    return ($this->storage->currentMap->nbLaps);
-                }
-                
-                
-                return 1;
-            }
-
-        } else {
-            return 1;
+        if ($this->storage->getCleanGamemodeName() == "endurocup") {
+            return -1;
         }
+
+        $scriptSettings = $this->connection->getModeScriptSettings();
+        if (!isset($scriptSettings['S_ForceLapsNb'])) {
+            return -1;
+        }
+
+        $gamemode = self::eXpGetCurrentCompatibilityGameMode();
+        if ($gamemode == GameInfos::GAMEMODE_LAPS && $this->config->lapsModeCountAllLaps) {
+            return -1;
+        }
+
+        $laps = (int)$scriptSettings['S_ForceLapsNb'];
+        if ($laps == 0 && ($gamemode == GameInfos::GAMEMODE_TIMEATTACK || $gamemode == GameInfos::GAMEMODE_LAPS)) {
+            return -1;
+        }
+
+        return max(0, $laps);
     }
 }

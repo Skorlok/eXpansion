@@ -2,10 +2,14 @@
 
 namespace ManiaLivePlugins\eXpansion\ServerStatistics;
 
+use ManiaLivePlugins\eXpansion\Core\Database\Database;
 use ManiaLivePlugins\eXpansion\Gui\ManiaLink\Window;
 
 class ServerStatistics extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugin
 {
+
+    /** @var ServerStatisticsDao */
+    private $dao;
 
     /** @var Window */
     private $statsWindow;
@@ -63,30 +67,8 @@ class ServerStatistics extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugin
         $this->plotterWindow->setName("Plotter");
         $this->plotterWindow->setSize(170, 110);
 
-        try {
-            $this->enableDatabase();
-        } catch (\Exception $e) {
-            $this->dumpException("Error while establishing MySQL connection!", $e);
-            exit(1);
-        }
-
-        if (!$this->db->tableExists("exp_server_stats")) {
-            $q = "CREATE TABLE `exp_server_stats` (
-          `server_login` VARCHAR( 30 ) NOT NULL,
-          `server_gamemode` INT( 2 ) NOT NULL,
-          `server_nbPlayers` INT( 3 ) NOT NULL,
-          `server_nbSpec` INT( 3 ) NOT NULL,
-          `server_mlRunTime` INT( 9 ) NOT NULL,
-          `server_upTime` INT( 9 ) NOT NULL,
-          `server_load` FLOAT(6,4) NOT NULL,
-          `server_ramTotal` BIGINT( 15 ) NOT NULL,
-          `server_ramFree` BIGINT( 15 ) NOT NULL,
-          `server_phpRamUsage` BIGINT( 15 ) NOT NULL,
-          `server_updateDate` INT( 9 ) NOT NULL,
-          KEY(`server_login`)
-          ) CHARACTER SET utf8 COLLATE utf8_general_ci ENGINE = MYISAM ;";
-            $this->db->execute($q);
-        }
+        $this->dao = new ServerStatisticsDao(Database::getConnection());
+        $this->dao->installSchema();
 
         foreach ($this->storage->players as $player) {
             if ($player->isConnected) {
@@ -107,29 +89,26 @@ class ServerStatistics extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugin
 
         if ($this->ellapsed % 120 == 0) {
             $memory = $this->metrics->getFreeMemory();
-            $q = 'INSERT INTO `exp_server_stats` (`server_login`, `server_gamemode`, `server_nbPlayers`, `server_nbSpec`
-          ,`server_mlRunTime`, `server_upTime`, `server_load`, `server_ramTotal`, `server_ramFree`
-          , `server_phpRamUsage`, `server_updateDate` )
-          VALUES(' . $this->db->quote($this->storage->serverLogin) . ',
-          ' . $this->db->quote($this->storage->gameInfos->gameMode) . ',
-          ' . $this->db->quote($this->nbPlayerMax) . ',
-          ' . $this->db->quote($this->nbSpecMax) . ',
-          ' . $this->db->quote(time() - $this->startTime) . ',
-          ' . $this->db->quote($this->metrics->getUptime()) . ',
-          ' . $this->db->quote($this->metrics->getAvgLoad()) . ',
-          ' . $this->db->quote($memory->total) . ',
-          ' . $this->db->quote($memory->free) . ',
-          ' . $this->db->quote(memory_get_usage()) . ',
-          ' . $this->db->quote(time()) . '
-          )';
+            $this->dao->addStats(
+                $this->storage->serverLogin,
+                array(
+                    'gameMode' => $this->storage->gameInfos->gameMode,
+                    'nbPlayers' => $this->nbPlayerMax,
+                    'nbSpec' => $this->nbSpecMax,
+                    'mlRunTime' => time() - $this->startTime,
+                    'upTime' => $this->metrics->getUptime(),
+                    'load' => $this->metrics->getAvgLoad(),
+                    'ramTotal' => $memory->total,
+                    'ramFree' => $memory->free,
+                    'phpRamUsage' => memory_get_usage()
+                ),
+                time()
+            );
 
             $this->nbPlayerMax = sizeof($this->players);
             $this->nbSpecMax = sizeof($this->spectators);
 
-            $this->db->execute($q);
-
-            $startTime = (time() - (24 * 60 * 60));
-            $this->db->execute("DELETE FROM `exp_server_stats` WHERE `server_updateDate` < $startTime");
+            $this->dao->deleteStatsBefore(time() - (24 * 60 * 60));
         }
 
         $this->ellapsed = ($this->ellapsed + 1) % 120;
@@ -155,23 +134,14 @@ class ServerStatistics extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugin
         /** @var \ManiaLivePlugins\eXpansion\Gui\Formaters\LongDate $formatter */
         $formatter = \ManiaLivePlugins\eXpansion\Gui\Formaters\LongDate::getInstance();
 
-        $avgPlayer = 'unknown';
-        $avgSpec = 'unknown';
-        $sql = 'SELECT AVG(server_nbPlayers) as avgPlayer, AVG(server_nbSpec) as avgSpec FROM exp_server_stats WHERE server_login = ' . $this->db->quote($this->storage->serverLogin);
-        foreach ($this->db->execute($sql)->fetchArrayOfObject() as $r) {
-            $avgPlayer = $r->avgPlayer;
-            $avgSpec = $r->avgSpec;
-        }
+        $averages = $this->dao->getAverages($this->storage->serverLogin);
+        $avgPlayer = $averages['players'] === null ? 'unknown' : strval($averages['players']);
+        $avgSpec = $averages['specs'] === null ? 'unknown' : strval($averages['specs']);
 
-        $nbPlayer = 'unknown';
-        $nbNation = 'unknown';
-        $totalPlayersTimes = 'unknown';
-        $sql = 'SELECT COUNT(*) as nbPlayer, COUNT(DISTINCT player_nation) as nbNation, SUM(player_timeplayed) as totalPlayersTimes FROM exp_players';
-        foreach ($this->db->execute($sql)->fetchArrayOfObject() as $r) {
-            $nbPlayer = $r->nbPlayer;
-            $nbNation = $r->nbNation;
-            $totalPlayersTimes = $formatter->format($r->totalPlayersTimes);
-        }
+        $totals = $this->dao->getPlayerTotals();
+        $nbPlayer = $totals['players'];
+        $nbNation = $totals['zones'];
+        $totalPlayersTimes = $formatter->format($totals['timePlayed']);
 
         $this->statsWindow->setTitle('Welcome to : ' . \ManiaLivePlugins\eXpansion\Gui\Gui::fixString($this->storage->server->name));
         $this->statsWindow->setParam("comment",        $this->statsWindow->handleSpecialChars(\ManiaLivePlugins\eXpansion\Gui\Gui::fixString($this->storage->server->comment, true)));
@@ -192,33 +162,26 @@ class ServerStatistics extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugin
     {
         $startTime = (time() - (24 * 60 * 60));
 
-        $datas = $this->db->execute(
-            "SELECT `server_nbPlayers` as players, server_nbSpec as specs, "
-            . " server_updateDate as date "
-            . " FROM exp_server_stats "
-            . " WHERE server_updateDate > " . $startTime
-            . "     AND server_login = " . $this->db->quote($this->storage->serverLogin)
-            . " ORDER BY `server_updateDate` ASC"
-        )->fetchArrayOfObject();
+        $datas = $this->dao->getHistory($this->storage->serverLogin, $startTime);
 
         $i = 0;
         $out = array();
         $max = 0;
 
         foreach ($datas as $data) {
-            while ($startTime + ($i * 120) - 60 < $data->date) {
+            while ($startTime + ($i * 120) - 60 < $data['date']) {
                 $out[0][] = 0;
                 $out[1][] = 0;
                 $i++;
             }
             $i++;
-            $out[0][] = $data->players;
-            $out[1][] = $data->specs;
-            if ($max < $data->players) {
-                $max = $data->players;
+            $out[0][] = $data['players'];
+            $out[1][] = $data['specs'];
+            if ($max < $data['players']) {
+                $max = $data['players'];
             }
-            if ($max < $data->specs) {
-                $max = $data->specs;
+            if ($max < $data['specs']) {
+                $max = $data['specs'];
             }
         }
 
@@ -229,16 +192,7 @@ class ServerStatistics extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugin
     {
         $startTime = (time() - (24 * 60 * 60));
 
-        $datas = $this->db->execute(
-            "SELECT `server_ramTotal` as total, "
-            . "`server_ramFree` as free, "
-            . "`server_phpRamUsage` as phpram, "
-            . "server_updateDate as date "
-            . " FROM exp_server_stats "
-            . " WHERE server_updateDate > " . $startTime
-            . "     AND server_login = " . $this->db->quote($this->storage->serverLogin)
-            . " ORDER BY `server_updateDate` ASC"
-        )->fetchArrayOfObject();
+        $datas = $this->dao->getHistory($this->storage->serverLogin, $startTime);
 
         $out = array();
         $i = 0;
@@ -255,16 +209,16 @@ class ServerStatistics extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugin
 
         foreach ($datas as $data) {
             if ($memory_limit == -1) {
-                $memory_limit = $data->total;
+                $memory_limit = $data['ram_total'];
             }
-            while ($startTime + ($i * 120) - 60 < $data->date) {
+            while ($startTime + ($i * 120) - 60 < $data['date']) {
                 $out[0][] = $memory_limit;
                 $out[1][] = 0;
                 $i++;
             }
             $i++;
             $out[0][] = $memory_limit;
-            $out[1][] = $data->phpram;
+            $out[1][] = $data['php_ram'];
         }
 
         $labels = array();
@@ -279,24 +233,18 @@ class ServerStatistics extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugin
     {
         $startTime = (time() - (24 * 60 * 60));
 
-        $datas = $this->db->execute(
-            "SELECT `server_load` as cpuload, server_updateDate as date"
-            . " FROM exp_server_stats "
-            . " WHERE server_updateDate > " . $startTime
-            . "     AND server_login = " . $this->db->quote($this->storage->serverLogin)
-            . " ORDER BY `server_updateDate` ASC"
-        )->fetchArrayOfObject();
+        $datas = $this->dao->getHistory($this->storage->serverLogin, $startTime);
 
         $out = array();
 
         $i = 0;
         foreach ($datas as $data) {
-            while ($startTime + ($i * 120) - 60 < $data->date) {
+            while ($startTime + ($i * 120) - 60 < $data['date']) {
                 $out[0][] = 0;
                 $i++;
             }
             $i++;
-            $out[0][] = $data->cpuload;
+            $out[0][] = $data['load'];
         }
 
         $this->showPlotter($login, "Cpu usage", $out, 100, $this->getXDateLabels($startTime), null, "f00", null);

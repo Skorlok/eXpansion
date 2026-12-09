@@ -7,6 +7,7 @@ use ManiaLive\Utilities\Time;
 use ManiaLivePlugins\eXpansion\AdminGroups\AdminGroups;
 use ManiaLivePlugins\eXpansion\AdminGroups\Permission;
 use ManiaLivePlugins\eXpansion\Core\ColorParser;
+use ManiaLivePlugins\eXpansion\Core\Database\Database;
 use ManiaLivePlugins\eXpansion\Core\I18n\Message;
 use ManiaLivePlugins\eXpansion\Gui\Gui;
 use ManiaLivePlugins\eXpansion\Gui\ManiaLink\Window;
@@ -97,6 +98,21 @@ abstract class LocalBase extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugi
     protected $config;
 
     /**
+     * @var LocalBaseDao
+     */
+    protected $dao;
+
+    /**
+     * @var int|null
+     */
+    protected $lapsSetting = null;
+
+    /**
+     * @var int|null
+     */
+    protected $nbLaps = null;
+
+    /**
      * All the messages need to be sent;
      *
      * @var Message
@@ -146,9 +162,130 @@ abstract class LocalBase extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugi
 
     abstract protected function secureBy($newTime, $oldTime);
 
+    /** @return string */
     abstract protected function getDbOrderCriteria();
 
-    abstract public function getNbOfLaps();
+    /** @return int */
+    abstract protected function getLapsSetting();
+
+    /** @return int */
+    public function getNbOfLaps()
+    {
+        if ($this->nbLaps === null) {
+            $this->refreshLaps();
+        }
+
+        return $this->nbLaps;
+    }
+
+    /** @return bool */
+    protected function refreshLaps()
+    {
+        $previous = $this->lapsSetting;
+        $this->lapsSetting = (int)$this->getLapsSetting();
+
+        $map = $this->storage->currentMap;
+        $nbLaps = $this->getMapNbLaps($map->lapRace, $map->nbLaps);
+        $this->nbLaps = $nbLaps === null ? -1 : $nbLaps;
+
+        return $previous !== null && $previous !== $this->lapsSetting;
+    }
+
+    /**
+     * @param bool $lapRace
+     * @param int $mapNbLaps
+     *
+     * @return int|null
+     */
+    protected function getMapNbLaps($lapRace, $mapNbLaps)
+    {
+        if (!$lapRace) {
+            return 0;
+        }
+        if ($this->lapsSetting != 0) {
+            return $this->lapsSetting;
+        }
+
+        return $mapNbLaps > 0 ? (int)$mapNbLaps : null;
+    }
+
+    /**
+     * @param string[] $uids
+     *
+     * @return array
+     */
+    protected function getMapsNbLaps(array $uids)
+    {
+        $currentNbLaps = $this->getNbOfLaps();
+
+        $maps = array();
+        foreach ($this->dao->getMapsLaps($uids) as $uid => $laps) {
+            $nbLaps = $this->getMapNbLaps($laps[0], $laps[1]);
+            if ($nbLaps !== null) {
+                $maps[$uid] = $nbLaps;
+            }
+        }
+
+        $uid = $this->storage->currentMap->uId;
+        if (in_array($uid, $uids)) {
+            $maps[$uid] = $currentNbLaps;
+        }
+
+        return $maps;
+    }
+
+    protected function checkLapsSetting()
+    {
+        $nbLaps = $this->nbLaps;
+        if (!$this->refreshLaps()) {
+            return;
+        }
+
+        if ($this->nbLaps !== $nbLaps) {
+            $this->updateCurrentChallengeRecords();
+        }
+        $this->resetRanks();
+    }
+
+    protected function resetRanks()
+    {
+        foreach ($this->storage->maps as $map) {
+            $map->localRecords = array();
+        }
+        $this->rank_needUpdated = true;
+        $this->computerServerRanks();
+    }
+
+    /** @param string|null $uid */
+    protected function migrateRecords($uid = null)
+    {
+        if ($this->storage->isRelay) {
+            return;
+        }
+
+        $current = $this->storage->currentMap;
+        if ($uid === null) {
+            $uids = $this->dao->getMapsWithInvalidRecords();
+            $maps = array();
+            foreach ($this->dao->getMapsLaps($uids) as $mapUid => $laps) {
+                $maps[$mapUid] = array($laps[0], $laps[2]);
+            }
+            if (in_array($current->uId, $uids)) {
+                $maps[$current->uId] = array($current->lapRace, $current->nbCheckpoints);
+            }
+        } else {
+            $maps = array($uid => array($current->lapRace, $current->nbCheckpoints));
+        }
+
+        if (empty($maps)) {
+            return;
+        }
+
+        $migrated = $this->dao->migrateRecords($maps, $this->getScoreType() == self::SCORE_TYPE_TIME);
+        if ($migrated > 0 && $uid === null) {
+            $this->console($migrated . ' records moved to the new numbering of the laps');
+        }
+    }
 
     public function eXpOnInit()
     {
@@ -161,6 +298,8 @@ abstract class LocalBase extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugi
 
         $this->setPublicMethod("getCurrentChallangePlayerRecord");
         $this->setPublicMethod("getPlayersRecordsForAllMaps");
+        $this->setPublicMethod("getPlayerScoresForAllMaps");
+        $this->setPublicMethod("getRankedRecords");
         $this->setPublicMethod("getRecords");
         $this->setPublicMethod("getRanks");
         $this->setPublicMethod("getPlayerRank");
@@ -239,7 +378,7 @@ abstract class LocalBase extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugi
 
         $this->enableStorageEvents();
         $this->enableDedicatedEvents();
-        $this->enableDatabase();
+        $this->dao = new LocalBaseDao(Database::getConnection(), $this->getScoreType(), $this->getDbOrderCriteria());
 
         //List of all records
         $cmd = $this->registerChatCommand("recs", "showRecsWindow", 0, true);
@@ -310,50 +449,9 @@ abstract class LocalBase extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugi
 
     public function eXpOnReady()
     {
-        //Creating the records table
-        if (!$this->db->tableExists("exp_records")) {
-            $q = "CREATE TABLE `exp_records` (
-                    `record_id` MEDIUMINT( 9 ) NOT NULL AUTO_INCREMENT PRIMARY KEY ,
-                    `record_challengeuid` VARCHAR( 27 ) NOT NULL DEFAULT '0',
-                    `record_playerlogin` VARCHAR( 30 ) NOT NULL DEFAULT '0',
-                    `record_nbLaps` INT( 3 ) NOT NULL,
-                    `record_score` MEDIUMINT( 9 ) DEFAULT '0',
-                    `record_nbFinish` MEDIUMINT( 4 ) DEFAULT '0',
-                    `record_avgScore` MEDIUMINT( 9 ) DEFAULT '0',
-                    `record_checkpoints` TEXT,
-                    `record_date` INT( 9 ) NOT NULL,
-                    KEY(`record_challengeuid` ,  `record_playerlogin` ,  `record_nbLaps`)
-                ) CHARACTER SET utf8 COLLATE utf8_general_ci ENGINE = MYISAM ;";
-            $this->db->execute($q);
-        }
-
-        $database = $this->db->execute("DESCRIBE `exp_records`")->fetchArrayOfObject();
-
-        // CHECK
-        $recordDateFound = false;
-        foreach ($database as $field) {
-            if ($field->Field == "record_date") {
-                if ($field->Type != "int(12)") {
-                    $q = "ALTER TABLE `exp_records` CHANGE `record_date` `record_date` INT( 12 ) NOT NULL;";
-                    $this->db->execute($q);
-                }
-            }
-
-            if ($field->Field == "score_type") {
-                $recordDateFound = true;
-            }
-        }
-
-        if (!$recordDateFound) {
-            $q = "ALTER TABLE `exp_records` ADD COLUMN score_type VARCHAR(10) DEFAULT 'time'";
-            $this->db->execute($q);
-        }
-
-
-        if ($this->db->tableExists("exp_ranks")) {
-            $q = 'DROP TABLE `exp_ranks`;';
-            $this->db->execute($q);
-        }
+        $this->dao->installSchema();
+        $this->refreshLaps();
+        $this->migrateRecords();
 
         $this->computerServerRanks();
 
@@ -419,34 +517,80 @@ abstract class LocalBase extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugi
      */
     public function getPlayersRecordsForAllMaps($login)
     {
-        $count = 0;
-        $uids = "";
+        $mapsByUid = array();
         foreach ($this->storage->maps as $map) {
             if (!isset($map->localRecords)) {
                 $map->localRecords = array();
             }
             if (!isset($map->localRecords[$login])) {
-                $count++;
-
-                $uids .= $this->db->quote($map->uId) . ",";
                 $mapsByUid[$map->uId] = $map;
             }
         }
 
-        if ($count > 0) {
-            $uids = trim($uids, ",");
-
-            $q = 'SELECT `rank`, `record_challengeuid` as `uid`, `record_score` as `score` FROM (SELECT *, IF(@prev <> exp_records.record_challengeuid, @rn:=-1,@rn), @prev:=exp_records.record_challengeuid, @rn:=@rn+1 AS `rank` FROM `exp_records`, (SELECT @rn:=0) rn, (SELECT @prev:=\'\') prev ORDER BY exp_records.record_challengeuid ASC, exp_records.record_score ASC) temp  WHERE `record_challengeuid` IN (' . $uids . ')	AND `record_playerlogin` = ' . $this->db->quote($login);
-            $data = $this->db->execute($q);
-
-            while ($row = $data->fetchObject()) {
-                $mapsByUid[$row->uid]->localRecords[$login] = array($row->rank, $row->score);
+        foreach ($this->dao->getPlayerPositions($login, $this->getMapsNbLaps(array_keys($mapsByUid))) as $uid => $position) {
+            if (isset($mapsByUid[$uid])) {
+                // positions start at 0 in localRecords
+                $mapsByUid[$uid]->localRecords[$login] = array($position[0] - 1, $position[1]);
             }
         }
     }
 
+    /**
+     * @param string $login
+     *
+     * @return int[]
+     */
+    public function getPlayerScoresForAllMaps($login)
+    {
+        $uids = array();
+        foreach ($this->storage->maps as $map) {
+            $uids[] = $map->uId;
+        }
+
+        return $this->dao->getPlayerScores($login, $this->getMapsNbLaps($uids));
+    }
+
+    /**
+     * @param string[] $uids
+     *
+     * @return array[]
+     */
+    public function getRankedRecords(array $uids)
+    {
+        $ranked = $this->dao->getRankedRecords($this->getMapsNbLaps($uids));
+
+        $logins = array();
+        foreach ($ranked as $record) {
+            $logins[$record[1]] = true;
+        }
+        $nicknames = array();
+        foreach (array_chunk(array_keys($logins), 1000) as $chunk) {
+            foreach ($this->dao->getPlayers($chunk) as $row) {
+                $nicknames[$row['login']] = $row['player_nickname'];
+            }
+        }
+
+        $records = array();
+        foreach ($ranked as $record) {
+            $records[] = array(
+                'record_challengeuid' => $record[0],
+                'record_playerlogin' => $record[1],
+                'record_score' => $record[2],
+                'player_nickname' => isset($nicknames[$record[1]]) ? $nicknames[$record[1]] : null,
+                'rank' => $record[3]
+            );
+        }
+
+        return $records;
+    }
+
     public function onBeginMap($map, $warmUp, $matchContinuation)
     {
+        if ($this->refreshLaps()) {
+            $this->resetRanks();
+        }
+        $this->migrateRecords($this->storage->currentMap->uId);
+
         //We get all the records
         $this->updateCurrentChallengeRecords();
 
@@ -610,7 +754,9 @@ abstract class LocalBase extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugi
             //Update the checkoints
             $nrecord->ScoreCheckpoints = $cpScore;
             //And the date on which the record was driven
-            $nrecord->date = time();
+            if ($force || $score != $recordtime_old) {
+                $nrecord->date = time();
+            }
 
             //Now we need to try and find a rank to the time
             $i = $recordrank_old - 2;
@@ -744,6 +890,82 @@ abstract class LocalBase extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugi
     }
 
     /**
+     * @param string $login
+     * @param int $score
+     * @param int[] $cpScore
+     */
+    protected function addRecordOfLaps($login, $score, $cpScore)
+    {
+        $nbLaps = $this->getCheckpointsNbLaps($cpScore);
+        if ($nbLaps === null || $nbLaps === $this->getNbOfLaps()) {
+            $this->addRecord($login, $score, $cpScore);
+        } else {
+            $this->saveRecordOfLaps($login, $score, $cpScore, $nbLaps);
+        }
+    }
+
+    /**
+     * @param int[] $cpScore
+     *
+     * @return int|null
+     */
+    protected function getCheckpointsNbLaps($cpScore)
+    {
+        $map = $this->storage->currentMap;
+        if (!$map->lapRace) {
+            return 0;
+        }
+
+        $nbLaps = LocalBaseDao::countLaps(count((array)$cpScore), $map->nbCheckpoints);
+        if ($nbLaps === 1 && $this->getNbOfLaps() === -1) {
+            return -1;
+        }
+
+        return $nbLaps;
+    }
+
+    /**
+     * @param string $login
+     * @param int $score
+     * @param int[] $cpScore
+     * @param int $nbLaps
+     */
+    protected function saveRecordOfLaps($login, $score, $cpScore, $nbLaps)
+    {
+        if ($this->storage->isRelay) {
+            return;
+        }
+
+        $uid = $this->storage->currentMap->uId;
+        $row = $this->dao->getPlayerRecord($uid, $login, $nbLaps);
+
+        if ($row === null) {
+            $record = new Record();
+            $record->login = $login;
+            $record->uId = $uid;
+            $record->time = $score;
+            $record->nbFinish = 1;
+            $record->avgScore = $score;
+            $record->ScoreCheckpoints = $cpScore;
+            $record->date = time();
+            $this->dao->insertRecord($record, $nbLaps);
+            return;
+        }
+
+        $record = $this->createRecordFromRow($row, 0, $uid);
+        $record->avgScore = ($record->nbFinish * $record->avgScore + $score) / ($record->nbFinish + 1);
+        $record->nbFinish++;
+        if ($this->isBetterTime($score, $record->time)) {
+            if ($score != $record->time) {
+                $record->date = time();
+            }
+            $record->time = $score;
+            $record->ScoreCheckpoints = $cpScore;
+        }
+        $this->dao->updateRecord($record, $nbLaps);
+    }
+
+    /**
      * Will update the record in the database.
      *
      * @param Record $record
@@ -758,16 +980,12 @@ abstract class LocalBase extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugi
             return;
         }
 
-        $uid = $record->uId;
-
         if ($isNew) {
             //If the record is new we insert
-            $q = 'INSERT INTO `exp_records` (`record_challengeuid`, `record_playerlogin`, `record_nbLaps` ,`record_score`, `record_nbFinish`, `record_avgScore`, `record_checkpoints`, `record_date` , `score_type`) VALUES(' . $this->db->quote($uid) . ', ' . $this->db->quote($record->login) . ', ' . $this->db->quote($this->getNbOfLaps()) . ', ' . $this->db->quote($record->time) . ', ' . $this->db->quote($record->nbFinish) . ', ' . $this->db->quote($record->avgScore) . ', ' . $this->db->quote(implode(",", $record->ScoreCheckpoints)) . ', ' . $this->db->quote($record->date) . ', ' . $this->db->quote($this->getScoreType()) . ')';
-            $this->db->execute($q);
+            $this->dao->insertRecord($record, $this->getNbOfLaps());
         } else {
             //If it isn't but it has been updated we update
-            $q = 'UPDATE `exp_records` SET `record_score` = ' . $this->db->quote($record->time) . ', `record_nbFinish` = ' . $this->db->quote($record->nbFinish) . ', `record_avgScore` = ' . $this->db->quote($record->avgScore) . ', `record_checkpoints` = ' . $this->db->quote(implode(",", $record->ScoreCheckpoints)) . ', `record_date` = ' . $this->db->quote($record->date) . ' WHERE `record_challengeuid` = ' . $this->db->quote($uid) . ' AND `record_playerlogin` =  ' . $this->db->quote($record->login) . ' AND `record_nbLaps` = ' . $this->db->quote($this->getNbOfLaps()) . ' AND `score_type` = ' . $this->db->quote($this->getScoreType()) . ';';
-            $this->db->execute($q);
+            $this->dao->updateRecord($record, $this->getNbOfLaps());
         }
     }
 
@@ -780,8 +998,7 @@ abstract class LocalBase extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugi
     protected function deleteRecordInDatabase(Record $record, $nbLaps)
     {
         try {
-            $q = 'DELETE FROM `exp_records` WHERE record_challengeuid = ' . $this->db->quote($record->uId) . ' AND record_playerlogin =' . $this->db->quote($record->login) . ' AND record_nbLaps = ' . $this->db->quote($nbLaps) . ' AND score_type = ' . $this->db->quote($this->getScoreType());
-            $this->db->execute($q);
+            $this->dao->deleteRecord($record->uId, $record->login, $nbLaps);
         } catch (\Exception $ex) {
             return false;
         }
@@ -832,44 +1049,41 @@ abstract class LocalBase extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugi
      */
     protected function buildCurrentChallangeRecords()
     {
-        $challenge = $this->storage->currentMap;
+        $uid = $this->storage->currentMap->uId;
+        $rows = $this->dao->getMapRecords($uid, $this->getNbOfLaps(), $this->config->recordsCount);
 
-        $cons = " AND record_nbLaps = " . $this->getNbOfLaps();
-
-        $q = "SELECT * FROM `exp_records`, `exp_players` WHERE `record_challengeuid` = " . $this->db->quote($challenge->uId) . " " . $cons . " AND `exp_records`.`record_playerlogin` = `exp_players`.`player_login` " . $cons . " AND `score_type` = " . $this->db->quote($this->getScoreType()) . " ORDER BY  " . $this->getDbOrderCriteria() . " LIMIT 0, " . $this->config->recordsCount . ";";
-        $dbData = $this->db->execute($q);
-
-        if ($dbData->recordCount() == 0) {
-            return array();
-        }
-
-        $i = 1;
         $records = array();
-        $players = array();
-        while ($data = $dbData->fetchObject()) {
-            $record = new Record();
-            $this->currentChallengePlayerRecords[$data->record_playerlogin] = $record;
-
-            $record->place = $i;
-            $record->login = $data->record_playerlogin;
-            $record->nickName = $data->player_nickname;
-            $record->time = $data->record_score;
-            $record->nbFinish = $data->record_nbFinish;
-            $record->date = $data->record_date;
-            $record->avgScore = $data->record_avgScore;
-            $record->nation = $data->player_nation;
-            $record->ScoreCheckpoints = explode(",", $data->record_checkpoints);
-            $record->uId = $this->storage->currentMap->uId;
-
-            if (isset($players[$record->login])) {
-                $this->db->execute("DELETE FROM `exp_records` WHERE record_id = " . $data->record_id);
-            } else {
-                $records[$i - 1] = $record;
-                $i++;
-            }
+        foreach ($rows as $i => $row) {
+            $record = $this->createRecordFromRow($row, $i + 1, $uid);
+            $this->currentChallengePlayerRecords[$record->login] = $record;
+            $records[$i] = $record;
         }
 
         return $records;
+    }
+
+    /**
+     * @param array $row 
+     * @param int $place
+     * @param string $uid
+     *
+     * @return Record
+     */
+    protected function createRecordFromRow(array $row, $place, $uid)
+    {
+        $record = new Record();
+        $record->place = $place;
+        $record->login = $row['record_playerlogin'];
+        $record->nickName = $row['player_nickname'];
+        $record->time = $row['record_score'];
+        $record->nbFinish = $row['record_nbfinish'];
+        $record->date = $row['record_date'];
+        $record->avgScore = $row['record_avgscore'];
+        $record->nation = $row['player_nation'];
+        $record->ScoreCheckpoints = explode(",", (string)$row['record_checkpoints']);
+        $record->uId = $uid;
+
+        return $record;
     }
 
     /**
@@ -880,15 +1094,9 @@ abstract class LocalBase extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugi
      */
     public function getTopSums()
     {
-        $q = 'SELECT `record_challengeuid`, GROUP_CONCAT(`record_playerlogin` ORDER BY `record_score` ASC) logins FROM     `exp_records` WHERE `record_challengeuid` IN (' . $this->getUidSqlString() . ') GROUP BY  `record_challengeuid`';
-        $sql = $this->db->execute($q);
-
         $topSums = array();
 
-        foreach ($sql->fetchArrayOfObject() as $value) {
-            $logins = explode(",", $value->logins);
-            array_flip($logins);
-            $logins = array_slice($logins, 0, 3);
+        foreach ($this->dao->getTopThreeByMap($this->getMapsNbLaps($this->getUidArray())) as $logins) {
             foreach ($logins as $index => $login) {
                 if (!array_key_exists($login, $topSums)) {
                     $topSums[$login] = (object)array("stats" => array(0 => 0, 1 => 0, 2 => 0), "total" => 0);
@@ -898,18 +1106,10 @@ abstract class LocalBase extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugi
             }
         }
 
-        $players = array_keys($topSums);
-        $playerlist = "";
-
-        foreach ($players as $player) {
-            $playerlist .= $this->db->quote($player) . ",";
-        }
-
-        $q = "SELECT * FROM `exp_players` where `player_login` IN (" . trim($playerlist, ',') . ");";
-        $sql = $this->db->execute($q);
-
-        foreach ($sql->fetchArrayOfObject() as $obj) {
-            $topSums[$obj->player_login]->{"nickName"} = $obj->player_nickname;
+        foreach ($this->dao->getPlayers(array_keys($topSums)) as $row) {
+            if (isset($topSums[$row['login']])) {
+                $topSums[$row['login']]->nickName = $row['player_nickname'];
+            }
         }
 
         uasort($topSums, function ($a, $b) {
@@ -936,36 +1136,15 @@ abstract class LocalBase extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugi
             $challenge = $this->storage->currentMap;
         }
 
-        $cons = " AND record_nbLaps = " . $this->getNbOfLaps();
-
-        $q = "SELECT * FROM `exp_records`, `exp_players` WHERE `record_challengeuid` = " . $this->db->quote($challenge->uId) . " " . $cons . " AND `exp_records`.`record_playerlogin` = `exp_players`.`player_login` " . $cons . " AND `score_type` = " . $this->db->quote($this->getScoreType()) . " ORDER BY " . $this->getDbOrderCriteria() . " LIMIT 0, " . $this->config->recordsCount . ";";
-
-        $dbData = $this->db->execute($q);
-
-        if ($dbData->recordCount() == 0) {
+        $laps = $this->getMapsNbLaps(array($challenge->uId));
+        if (!isset($laps[$challenge->uId])) {
             return array();
         }
+        $rows = $this->dao->getMapRecords($challenge->uId, $laps[$challenge->uId], $this->config->recordsCount);
 
-        $i = 1;
         $records = array();
-
-        while ($data = $dbData->fetchObject()) {
-
-            $record = new Record();
-
-            $record->place = $i;
-            $record->login = $data->record_playerlogin;
-            $record->nickName = $data->player_nickname;
-            $record->time = $data->record_score;
-            $record->nbFinish = $data->record_nbFinish;
-            $record->date = $data->record_date;
-            $record->avgScore = $data->record_avgScore;
-            $record->nation = $data->player_nation;
-            $record->ScoreCheckpoints = explode(",", $data->record_checkpoints);
-            $record->uId = $this->storage->currentMap->uId;
-
-            $records[$i - 1] = $record;
-            $i++;
+        foreach ($rows as $i => $row) {
+            $records[$i] = $this->createRecordFromRow($row, $i + 1, $challenge->uId);
         }
 
         return $records;
@@ -987,29 +1166,15 @@ abstract class LocalBase extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugi
             return $this->currentChallengePlayerRecords[$login];
         }
 
-        $q = "SELECT * FROM `exp_records`, `exp_players` WHERE `record_challengeuid` = " . $this->db->quote($uId) . " AND `record_playerlogin` = " . $this->db->quote($login) . " AND `player_login` = `record_playerlogin` AND `score_type` = " . $this->db->quote($this->getScoreType()) . "  AND record_nbLaps = " . $this->getNbOfLaps() . ";";
-
-        $dbData = $this->db->execute($q);
-        if ($dbData->recordCount() > 0) {
-
-            $record = new Record();
-            $data = $dbData->fetchObject();
-
-            $record->place = $this->config->recordsCount + 1;
-            $record->login = $data->record_playerlogin;
-            $record->nickName = $data->player_nickname;
-            $record->time = $data->record_score;
-            $record->nbFinish = $data->record_nbFinish;
-            $record->avgScore = $data->record_avgScore;
-            $record->date = $data->record_date;
-            $record->nation = $data->player_nation;
-            $record->ScoreCheckpoints = explode(",", $data->record_checkpoints);
-            $record->uId = $this->storage->currentMap->uId;
-
-            $this->currentChallengePlayerRecords[$login] = $record;
-        } else {
+        $row = $this->dao->getPlayerRecord($uId, $login, $this->getNbOfLaps());
+        if ($row === null) {
             return false;
         }
+
+        $record = $this->createRecordFromRow($row, $this->config->recordsCount + 1, $uId);
+        $this->currentChallengePlayerRecords[$login] = $record;
+
+        return $record;
     }
 
     public function getCurrentChallangePlayerRecord($login)
@@ -1558,24 +1723,22 @@ abstract class LocalBase extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugi
             $this->rank_needUpdated = false;
             $this->total_ranks = -1;
             $this->player_ranks = array();
-
-            $nbTrack = sizeof($this->storage->maps);
-            $uids = $this->getUidSqlString();
-
-            // All the ranked players in a single query, instead of 2 queries for each player
-            $q = 'SELECT record_playerlogin as login, ((SUM(`rank`) + (' . $nbTrack . ' - Count(*))*' . $this->config->recordsCount . ')/' . $nbTrack . ') as `tscore`, Count(1) as nbRecords,  ' . $nbTrack . ' as nbMaps FROM
-            (SELECT *, IF(@prev <> exp_records.record_challengeuid, @rn:=-1,@rn), @prev:=exp_records.record_challengeuid, @rn:=@rn+1 AS `rank` FROM `exp_records`, (SELECT @rn:=0) rn, (SELECT @prev:=\'\') prev ORDER BY exp_records.record_challengeuid ASC, exp_records.record_score ASC) temp
-            WHERE record_challengeuid IN (' . $uids . ') GROUP BY record_playerlogin ORDER BY tscore ASC';
-
-            $dbData = $this->db->execute($q);
-
             $this->ranks = array();
 
-            if ($dbData->recordCount() == 0) {
-                return $this->ranks;
+            $uids = $this->getUidArray();
+            $nbTrack = sizeof($uids);
+            if ($nbTrack == 0) {
+                return;
             }
 
-            $this->total_ranks = $dbData->recordCount();
+            // All the ranked players in a single query, instead of 2 queries for each player
+            $rows = $this->dao->getServerRankSums($this->getMapsNbLaps($uids), $this->config->recordsCount);
+
+            if (empty($rows)) {
+                return;
+            }
+
+            $this->total_ranks = sizeof($rows);
 
             $tempranks = array();
             $loginlist = array();
@@ -1583,7 +1746,16 @@ abstract class LocalBase extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugi
             $betters = 0;
             $previousScore = null;
 
-            while ($data = $dbData->fetchObject()) {
+            foreach ($rows as $row) {
+                $nbRecords = (int)$row['nb_records'];
+                $data = (object)array(
+                    'login' => $row['login'],
+                    // average position (starting at 0), a map without record counts as recordsCount
+                    'tscore' => (float)((int)$row['pos_sum'] - $nbRecords + ($nbTrack - $nbRecords) * $this->config->recordsCount) / $nbTrack,
+                    'nbRecords' => $nbRecords,
+                    'nbMaps' => $nbTrack,
+                );
+
                 // players with the same score share the same rank
                 if ($data->tscore !== $previousScore) {
                     $betters = $i - 1;
@@ -1604,20 +1776,21 @@ abstract class LocalBase extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugi
 
             $this->debug("Fetching Records from Database !");
 
-            $q = 'SELECT record_playerlogin AS login, SUM(record_nbFinish) as nbFinish, MAX(record_date) AS lastRec FROM exp_records WHERE record_playerlogin IN (' . $this->getLoginSqlString($loginlist) . ') GROUP BY record_playerlogin LIMIT 0,100';
-
-            $dbData = $this->db->execute($q);
-
-            while ($data = $dbData->fetchObject()) {
-                $tempranks[$data->login] = (object)array_merge((array)$tempranks[$data->login], (array)$data);
+            foreach ($this->dao->getFinishStats($loginlist) as $row) {
+                if (isset($tempranks[$row['login']])) {
+                    $tempranks[$row['login']]->nbFinish = $row['nb_finish'];
+                    $tempranks[$row['login']]->lastRec = $row['last_rec'];
+                }
             }
 
             $this->debug("Fetching Players from Database !");
-            $q = 'SELECT player_login as login, player_nickname, player_updated, player_wins, player_timeplayed, player_nation FROM exp_players WHERE player_login IN (' . $this->getLoginSqlString($loginlist) . ') LIMIT 0,100;';
 
-            $dbData = $this->db->execute($q);
-            while ($data = $dbData->fetchObject()) {
-                $tempranks[$data->login] = (object)array_merge((array)$tempranks[$data->login], (array)$data);
+            foreach ($this->dao->getPlayers($loginlist) as $row) {
+                if (isset($tempranks[$row['login']])) {
+                    foreach ($row as $property => $value) {
+                        $tempranks[$row['login']]->$property = $value;
+                    }
+                }
             }
 
             $this->ranks = array_values($tempranks);
@@ -1757,10 +1930,7 @@ abstract class LocalBase extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugi
             return;
         }
 
-        $q = "SELECT * FROM `exp_records` WHERE `exp_records`.`record_playerlogin` = " . $this->db->quote($playerLogin) . ";";
-        $ret = $this->db->execute($q);
-
-        if ($ret->recordCount() == 0) {
+        if (!$this->dao->hasPlayerRecords($playerLogin)) {
             $this->eXpChatSendServerMessage("Can't delete records: Login %s has no records.", $login, array($playerLogin));
             return;
         }
@@ -1775,9 +1945,8 @@ abstract class LocalBase extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugi
             return;
         }
 
-        $q = "DELETE FROM `exp_records` WHERE `exp_records`.`record_playerlogin` = " . $this->db->quote($playerLogin) . ";";
         try {
-            $this->db->execute($q);
+            $this->dao->deletePlayerRecords($playerLogin);
             Gui::showNotice("All records by " . $playerLogin . " are now deleted\n Widgets and records will update at next map.", $login);
         } catch (\Exception $e) {
             Gui::showNotice("Error deleting records by " . $playerLogin, $login);
@@ -1796,32 +1965,6 @@ abstract class LocalBase extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugi
         }
 
         return $uids;
-    }
-
-    /**
-     * Returns a string to be used to in SQL to flter tracks
-     *
-     * @return string
-     */
-    public function getUidSqlString()
-    {
-        $uids = "";
-        foreach ($this->storage->maps as $map) {
-            $uids .= $this->db->quote($map->uId) . ",";
-        }
-
-        return trim($uids, ",");
-    }
-
-
-    public function getLoginSqlString($logins)
-    {
-        $out = "";
-        foreach ($logins as $login) {
-            $out .= $this->db->quote($login) . ",";
-        }
-
-        return trim($out, ",");
     }
 
     public function getObjbyPropValue(&$array, $prop, $value)

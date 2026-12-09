@@ -90,6 +90,13 @@ class JoinLeaveMessage extends ExpPlugin
         return $playtime;
     }
 
+    private function getStoredPlayTime($login)
+    {
+        $dbPlayer = $this->storage->getDbPlayer($login);
+
+        return $dbPlayer === null ? 0 : (int)$dbPlayer->getPlayTime();
+    }
+
     public function getTotalPlayTime($login)
     {
         $playtime = "0 hours 0 min 0 sec";
@@ -97,23 +104,16 @@ class JoinLeaveMessage extends ExpPlugin
             return $playtime;
         }
 
-        $q = "Select `player_timeplayed` as stamp 
-from `exp_players` WHERE `player_login` = " . $this->db->quote($login) . ";";
-        $result = $this->db->execute($q);
+        $stamp = $this->getStoredPlayTime($login);
 
-        $stamp = intval($result->fetchObject()->stamp);
-
-        if ($stamp) {
-            $start = new DateTime();
-            $start->setTimestamp(0);
-
-            $time = new DateTime();
-            $time->setTimestamp($stamp);
+        if ($stamp > 0) {
+            $start = new DateTime('@0');
+            $time = new DateTime('@' . $stamp);
 
             $diff = $time->diff($start);
 
-            $playtime = $diff->format("%m") . " months " . $diff->format("%d") . " days " . $diff->format("%H")
-                . " hours " . $diff->format("%i") . " min " . $diff->format("%s") . " sec";
+            $playtime = ($diff->y ? $diff->y . " years " : "") . $diff->format("%m") . " months " . $diff->format("%d") . " days " . $diff->format("%H")
+            . " hours " . $diff->format("%i") . " min " . $diff->format("%s") . " sec";
         }
 
         return $playtime;
@@ -156,7 +156,7 @@ from `exp_players` WHERE `player_login` = " . $this->db->quote($login) . ";";
             $grpName = AdminGroups::getGroupName($login);
 
             $config = Config::getInstance();
-            $playTime = Helper::formatPastTime($this->storage->getDbPlayer($login)->getPlayTime(), 2);
+            $playTime = Helper::formatPastTime($this->getStoredPlayTime($login), 2);
             $joinTimeArgs = array('$z$s' . $nick . '$z$s', $login, $country, $spec, $grpName, $playTime);
             $joinArgs = array('$z$s' . $nick . '$z$s', $login, $country, $spec, $grpName);
 

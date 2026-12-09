@@ -3,6 +3,7 @@
 namespace ManiaLivePlugins\eXpansion\Widgets_EndRankings;
 
 use ManiaLive\PluginHandler\Dependency;
+use ManiaLivePlugins\eXpansion\Core\Database\Database;
 use ManiaLivePlugins\eXpansion\Core\types\ExpPlugin;
 use ManiaLivePlugins\eXpansion\Gui\Formaters\LongDate;
 use ManiaLivePlugins\eXpansion\Gui\ManiaLink\Widget;
@@ -13,7 +14,10 @@ class Widgets_EndRankings extends ExpPlugin
     private $widget1;
     private $widget2;
     private $widget3;
-    
+
+    /** @var Widgets_EndRankingsDao */
+    private $dao;
+
     public function eXpOnInit()
     {
         $this->addDependency(new Dependency('\ManiaLivePlugins\eXpansion\\LocalRecords\\LocalRecords'));
@@ -22,7 +26,7 @@ class Widgets_EndRankings extends ExpPlugin
     public function eXpOnReady()
     {
         $this->enableDedicatedEvents();
-        $this->enableDatabase();
+        $this->dao = new Widgets_EndRankingsDao(Database::getConnection());
         $this->config = Config::getInstance();
 
         $this->widget1 = new Widget("Widgets_EndRankings\Gui\Widgets\Panel.xml");
@@ -41,11 +45,6 @@ class Widgets_EndRankings extends ExpPlugin
         $this->widget3->setParam("title", "Top Donators");
     }
 
-    /**
-     * displayWidget(string $login)
-     *
-     * @param string $login
-     */
     public function displayWidgets()
     {
         /** @var Config */
@@ -53,19 +52,19 @@ class Widgets_EndRankings extends ExpPlugin
 
         $this->widget1->setSize(40, (3 * $this->config->rankPanel_nbFields) + 4.5);
         $this->widget1->setPosition($this->config->rankPanel_PosX, $this->config->rankPanel_PosY, 0);
-        $this->setPanelParams($this->widget1, $this->callPublicMethod("\\ManiaLivePlugins\\eXpansion\\LocalRecords\\LocalRecords", "getRanks"), $this->config->rankPanel_nbFields);
+        $this->setPanelParams($this->widget1, $this->callPublicMethod("\\ManiaLivePlugins\\eXpansion\\LocalRecords\\LocalRecords", "getRanks"), $this->config->rankPanel_nbFields, 'ranks');
         $this->widget1->show(null, true);
 
 
         $this->widget2->setSize(40, (3 * $this->config->playtimePanel_nbFields) + 4.5);
         $this->widget2->setPosition($this->config->playtimePanel_PosX, $this->config->playtimePanel_PosY, 0);
-        $this->setPanelParams($this->widget2, $this->getTopPlaytime(), $this->config->playtimePanel_nbFields);
+        $this->setPanelParams($this->widget2, $this->dao->getTopOnlineTime($this->config->playtimePanel_nbFields), $this->config->playtimePanel_nbFields, 'playtime');
         $this->widget2->show(null, true);
 
 
         $this->widget3->setSize(40, (3 * $this->config->donatorPanel_nbFields) + 4.5);
         $this->widget3->setPosition($this->config->donatorPanel_PosX, $this->config->donatorPanel_PosY, 0);
-        $this->setPanelParams($this->widget3, $this->getTopDonators(), $this->config->donatorPanel_nbFields);
+        $this->setPanelParams($this->widget3, $this->dao->getTopDonators($this->storage->serverLogin, $this->config->donatorPanel_nbFields), $this->config->donatorPanel_nbFields, 'donators');
         $this->widget3->show(null, true);
     }
 
@@ -73,67 +72,43 @@ class Widgets_EndRankings extends ExpPlugin
      * Fill the params of the Gui\Widgets\Panel.xml template.
      * The items are either server ranks (tscore), playtimes (longDate) or donations (data).
      */
-    private function setPanelParams(Widget $widget, $items, $nbFields)
+    private function setPanelParams(Widget $widget, $items, $nbFields, $type)
     {
         /** @var LongDate $formatter */
         $formatter = LongDate::getInstance();
 
         $rows = array();
-        foreach ($items as $item) {
-            $row = array(
-                'posY'       => -3 * count($rows),
-                'rank'       => count($rows) + 1,
-                'isPlaytime' => property_exists($item, 'longDate'),
-                'isRank'     => property_exists($item, 'tscore'),
-            );
-            if ($row['isPlaytime']) {
-                $row['nickname'] = $widget->handleSpecialChars($item->nickname);
-                $row['value']    = $widget->handleSpecialChars($formatter->format($item->longDate));
-            } elseif ($row['isRank']) {
-                $row['nickname'] = $widget->handleSpecialChars($item->player_nickname);
-                $row['value']    = $widget->handleSpecialChars(number_format($item->tscore + 1, 2));
-            } else {
-                $row['nickname'] = $widget->handleSpecialChars($item->nickname);
-                $row['value']    = $widget->handleSpecialChars(strval($item->data));
-            }
-            $rows[] = $row;
-
-            if (count($rows) == $nbFields) {
+        foreach ((array)$items as $item) {
+            if (count($rows) >= $nbFields) {
                 break;
             }
+
+            if ($type === 'ranks') {
+                $nickname = $item->player_nickname;
+                $value = number_format($item->tscore + 1, 2);
+            } elseif ($type === 'playtime') {
+                $nickname = $item['nickname'];
+                $value = $formatter->format($item['total_time']);
+            } elseif ($type === 'donators') {
+                $nickname = $item['nickname'];
+                $value = strval($item['total_planets']);
+            } else {
+                $nickname = '';
+                $value = '';
+            }
+
+            $rows[] = array(
+                'posY' => -3 * count($rows),
+                'rank' => count($rows) + 1,
+                'isPlaytime' => $type === 'playtime',
+                'isRank' => $type === 'ranks',
+                'nickname' => $widget->handleSpecialChars($nickname),
+                'value' => $widget->handleSpecialChars($value),
+            );
         }
 
         $widget->setParam("bgSizeY", (3 * $nbFields) + 4.5);
         $widget->setParam("rows",    $rows);
-    }
-
-    public function getTopDonators()
-    {
-        $this->storage->serverLogin;
-        $sql = 'SELECT transaction_fromLogin as login, player_nickname as nickname, SUM(transaction_amount) as data'
-            . ' FROM exp_planet_transaction, exp_players'
-            . ' WHERE transaction_toLogin = ' . $this->db->quote($this->storage->serverLogin) . ''
-            . ' AND transaction_subject = \'server_donation\''
-            . ' AND transaction_fromLogin = player_login'
-            . ' GROUP BY transaction_fromLogin, player_nickname'
-            . ' ORDER BY data DESC'
-            . ' LIMIT 0, 100';
-        $data = $this->db->execute($sql);
-
-        return $data->fetchArrayOfObject();
-    }
-
-    public function getTopPlaytime()
-    {
-        $this->storage->serverLogin;
-        $sql = 'SELECT player_nickname as nickname, player_timeplayed as longDate'
-            . ' FROM exp_players'
-            . ' ORDER BY longDate DESC'
-            . ' LIMIT 0, 100';
-
-        $data = $this->db->execute($sql);
-
-        return $data->fetchArrayOfObject();
     }
 
     public function onBeginMap($map, $warmUp, $matchContinuation)
@@ -174,6 +149,7 @@ class Widgets_EndRankings extends ExpPlugin
         $this->widget2 = null;
         $this->widget3 = null;
         $this->config = null;
+        $this->dao = null;
         parent::eXpOnUnload();
     }
 }

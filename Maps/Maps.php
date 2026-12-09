@@ -8,6 +8,7 @@ use ManiaLive\Utilities\Time;
 use ManiaLivePlugins\eXpansion\AdminGroups\AdminCmd;
 use ManiaLivePlugins\eXpansion\AdminGroups\AdminGroups;
 use ManiaLivePlugins\eXpansion\AdminGroups\Permission;
+use ManiaLivePlugins\eXpansion\Core\Database\Database;
 use ManiaLivePlugins\eXpansion\Core\types\Bill;
 use ManiaLivePlugins\eXpansion\Core\types\ExpPlugin;
 use ManiaLivePlugins\eXpansion\Donate\Config as Donate;
@@ -19,7 +20,6 @@ use ManiaLivePlugins\eXpansion\Helpers\Helper;
 use ManiaLivePlugins\eXpansion\Helpers\GBXChallMapFetcher;
 use ManiaLivePlugins\eXpansion\Maps\Structures\MapSortMode;
 use ManiaLivePlugins\eXpansion\Maps\Structures\MapWish;
-use ManiaLivePlugins\eXpansion\Maps\Structures\MapInfos;
 use ManiaLivePlugins\eXpansion\Menu\Menu;
 use Maniaplanet\DedicatedServer\Structures\GameInfos;
 use Maniaplanet\DedicatedServer\Structures\Map;
@@ -31,6 +31,9 @@ class Maps extends ExpPlugin
 
     /** @var DonateConfig */
     private $donateConfig;
+
+    /** @var MapsDao */
+    private $dao;
 
     /** @var MapWish[] */
     private $queue = array();
@@ -113,6 +116,7 @@ class Maps extends ExpPlugin
         $this->msg_errMxId = eXpGetMessage("#admin_error#You must include a MX map ID!");
         $this->msg_mapAdd = eXpGetMessage('#admin_action#Map #variable# %1$s #admin_action#added to playlist by #variable#%2$s');
         $this->msg_skipleft = eXpGetMessage('#queue#Skipping map #variable#%1$s #queue#, because #variable#%2$s #queue#left'); // '%1$s' = Map Name, '%2$s' = requester nickname
+        $this->dao = new MapsDao(Database::getConnection());
         $this->enableDedicatedEvents();
 
         Menu::addMenuItem("Maps",
@@ -670,13 +674,11 @@ class Maps extends ExpPlugin
                 $this->eXpChatSendServerMessage("#error#You cannot filter behind yourself!", $login);
                 return;
             }
-            $dbPlayer = $this->db->execute("SELECT `player_login` FROM `exp_players` WHERE `player_login` = ". $this->db->quote($targetLogin))->fetchObject();
-            if (!$dbPlayer) {
+            if (!$this->dao->playerExists($targetLogin)) {
                 $this->eXpChatSendServerMessage("#error#The login you entered does not exist in the database!", $login);
                 return;
             }
-            $dbPlayerRecords = $this->db->execute("SELECT count(`record_challengeuid`) AS `record_count` FROM `exp_records` WHERE `record_playerlogin` = ". $this->db->quote($targetLogin))->fetchObject();
-            if (!isset($dbPlayerRecords->record_count) || $dbPlayerRecords->record_count <= 0) {
+            if ($this->dao->countPlayerRecords($targetLogin) <= 0) {
                 $this->eXpChatSendServerMessage("#error#The login you entered has no records in the database!", $login);
                 return;
             }
@@ -775,9 +777,15 @@ class Maps extends ExpPlugin
     public function showMapListWindow($login)
     {
         $localrecordsLoaded = false;
+        $targetScores = array();
         if ($this->isPluginLoaded('\ManiaLivePlugins\eXpansion\LocalRecords\LocalRecords')) {
             $this->callPublicMethod('\ManiaLivePlugins\\eXpansion\\LocalRecords\\LocalRecords', 'getPlayersRecordsForAllMaps', $login);
             $localrecordsLoaded = true;
+
+            $sortMode = isset(MapsFilterHelper::$playerSortModes[$login]) ? MapsFilterHelper::$playerSortModes[$login] : null;
+            if ($sortMode !== null && $sortMode->searchFilter === 'behindlogin' && !empty($sortMode->filterParam)) {
+                $targetScores = $this->callPublicMethod('\ManiaLivePlugins\\eXpansion\\LocalRecords\\LocalRecords', 'getPlayerScoresForAllMaps', $sortMode->filterParam);
+            }
         }
 
         $mapratingLoaded = false;
@@ -790,7 +798,7 @@ class Maps extends ExpPlugin
             $this->mapListWindowOpened[$login] = true;
         }
 
-        $filteredMaps = MapsFilterHelper::filterMaps($login, $this->history);
+        $filteredMaps = MapsFilterHelper::filterMaps($login, $this->history, $targetScores);
 
         $items = array();
         $data  = array();

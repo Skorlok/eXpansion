@@ -393,7 +393,6 @@ class ChatAdmin extends ExpPlugin
         AdminGroups::addAlias($cmd, 'clublinks');
         AdminGroups::addAlias($cmd, 'clublink');
 
-        $this->enableDatabase();
         $this->enableTickerEvent();
         self::$showActions['ignore'] = 'exp:eXpansion.ChatAdmin:showIgnoreList';
         self::$showActions['ban'] = 'exp:eXpansion.ChatAdmin:showBanList';

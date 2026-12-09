@@ -5,6 +5,7 @@ namespace ManiaLivePlugins\eXpansion\Quiz;
 use ManiaLive\Application\ErrorHandling;
 use ManiaLivePlugins\eXpansion\AdminGroups\AdminGroups;
 use ManiaLivePlugins\eXpansion\AdminGroups\Permission;
+use ManiaLivePlugins\eXpansion\Core\Database\Database;
 use ManiaLivePlugins\eXpansion\Gui\ManiaLink\Widget;
 use ManiaLivePlugins\eXpansion\Gui\ManiaLink\Window;
 use ManiaLivePlugins\eXpansion\Gui\Structures\Script;
@@ -77,6 +78,9 @@ class Quiz extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugin
     /** @var \ManiaLivePlugins\eXpansion\Core\DataAccess */
     private $dataAccess = null;
 
+    /** @var QuizDao */
+    private $dao;
+
     /**
      * onLoad()
      * Function called on loading of ManiaLive.
@@ -86,31 +90,13 @@ class Quiz extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugin
     public function eXpOnLoad()
     {
         $this->enableDedicatedEvents();
-        $this->enableDatabase();
 
         $this->config = Config::getInstance();
 
         $this->dataAccess = \ManiaLivePlugins\eXpansion\Core\DataAccess::getInstance();
 
-        if (!$this->db->tableExists("quiz_questions")) {
-            $this->db->execute("CREATE TABLE IF NOT EXISTS `quiz_questions` (
-            `id` int(11) NOT NULL AUTO_INCREMENT,
-            `question` text COLLATE utf8_bin NOT NULL,
-            `answers` text COLLATE utf8_bin NOT NULL,
-            `asker` text COLLATE utf8_bin NOT NULL,
-            PRIMARY KEY (`id`)
-            ) ENGINE=MYISAM AUTO_INCREMENT=1 DEFAULT CHARSET=utf8 COLLATE=utf8_bin;");
-        }
-
-        if (!$this->db->tableExists("quiz_points")) {
-            $this->db->execute("CREATE TABLE IF NOT EXISTS `quiz_points` (
-            `id` int(11) NOT NULL AUTO_INCREMENT,
-            `score` int(11) NOT NULL DEFAULT '1',
-            `login` text COLLATE utf8_bin NOT NULL,  
-            `nickName` varchar(100) COLLATE utf8_bin NOT NULL DEFAULT '',
-            PRIMARY KEY (`id`)
-            ) ENGINE=MYISAM AUTO_INCREMENT=1 DEFAULT CHARSET=utf8 COLLATE=utf8_bin; ");
-        }
+        $this->dao = new QuizDao(Database::getConnection());
+        $this->dao->installSchema();
 
 
         $command = $this->registerChatCommand("ask", "ask", -1, true);
@@ -185,9 +171,8 @@ class Quiz extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugin
         $this->hiddenQuestionWindow->setTitle("Set order");
         $this->hiddenQuestionWindow->registerScript(new Script("Quiz/Gui/Scripts/ClickScript"));
 
-        $data = $this->db->execute("SELECT * FROM `quiz_points` order by score desc;")->fetchArrayOfObject();
-        foreach ($data as $player) {
-            $this->players[$player->login] = new Structures\QuizPlayer($player->login, $player->nickName, (int)$player->score);
+        foreach ($this->dao->getPoints() as $row) {
+            $this->players[$row['login']] = new Structures\QuizPlayer($row['login'], $row['nickname'], $row['points']);
         }
 
         $this->setPublicMethod("ask");
@@ -216,16 +201,11 @@ class Quiz extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugin
                 $dbanswer .= $answer->answer . ", ";
             }
             $dbanswer = trim($dbanswer, ", ");
-            $this->db->execute(
-                "INSERT INTO `quiz_questions` (question, answers, asker) VALUES ("
-                . $this->db->quote($question->question)
-                . ", " . $this->db->quote($dbanswer) . ", " . $this->db->quote($question->asker->login) . ");"
-            );
+            $this->dao->addQuestion($question->question, $dbanswer, $question->asker->login);
         } catch (\Exception $e) {
             $this->console($e->getMessage());
             ErrorHandling::displayAndLogError($e);
-            ErrorHandling::logError($e);
-            // silent exception
+            // silent exception: the question is asked even if it can't be logged
         }
         $this->questionDb[] = $question;
         $this->chooseNextQuestion($question->asker->login);
@@ -318,7 +298,7 @@ class Quiz extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugin
         $this->questionDb = array();
         $this->currentQuestion = null;
         $this->questionCounter = 0;
-        $this->db->execute('TRUNCATE TABLE`quiz_points`;');
+        $this->dao->resetPoints();
         $this->eXpChatSendServerMessage($this->msg_reset);
         
         if ($this->widget instanceof Widget) {
@@ -409,23 +389,14 @@ class Quiz extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugin
                 }
                 $this->showPoints();
             }
-            $count = $this->db->execute(
-                "SELECT * FROM `quiz_points` where login = "
-                . $this->db->quote($target) . " LIMIT 1;"
-            )->recordCount();
-            if ($count) {
-                $this->db->execute(
-                    "UPDATE `quiz_points` SET `score` = " . $this->db->quote($this->players[$target]->points)
-                    . " where `login` = " . $this->db->quote($target) . ";"
-                );
-            } else {
-                $this->db->execute(
-                    "INSERT INTO `quiz_points` (login,nickName,score) values(" . $this->db->quote($target) . ", "
-                    . $this->db->quote($this->players[$target]->nickName) . ", "
-                    . $this->db->quote($this->players[$target]->points) . ");"
-                );
-            }
+            $this->savePoints($target);
         }
+    }
+
+    private function savePoints($target)
+    {
+        $player = $this->players[$target];
+        $this->dao->savePoints($target, $player->nickName, $player->points);
     }
 
     public function removePoint($login, $target)
@@ -441,22 +412,7 @@ class Quiz extends \ManiaLivePlugins\eXpansion\Core\types\ExpPlugin
                     );
                 }
                 $this->players[$target]->points--;
-                $count = $this->db->execute(
-                    "SELECT * FROM `quiz_points` where login = " . $this->db->quote($target)
-                    . " LIMIT 1;"
-                )->recordCount();
-                if ($count) {
-                    $this->db->execute(
-                        "UPDATE `quiz_points` SET `score` = " . $this->db->quote($this->players[$target]->points)
-                        . " where `login` = " . $this->db->quote($target) . ";"
-                    );
-                } else {
-                    $this->db->execute(
-                        "INSERT INTO `quiz_points` (login,nickName,score) values(" . $this->db->quote($target) . ", "
-                        . $this->db->quote($this->players[$target]->nickName) . ", "
-                        . $this->db->quote($this->players[$target]->points) . ");"
-                    );
-                }
+                $this->savePoints($target);
                 $this->showPoints();
             }
         }

@@ -2,8 +2,10 @@
 
 namespace ManiaLivePlugins\eXpansion\Core;
 
-use ManiaLive\Database\Connection as DbConnection;
 use ManiaLive\DedicatedApi\Callback\Event as ServerEvent;
+use ManiaLive\Utilities\Console;
+use ManiaLivePlugins\eXpansion\Core\Database\Database;
+use ManiaLivePlugins\eXpansion\Core\Database\DatabaseException;
 
 /**
  * This will menage bills in order to insert them into the database so that all transactions are saved. It will allow
@@ -24,9 +26,9 @@ class BillManager implements \ManiaLive\DedicatedApi\Callback\Listener
     /**
      * The database connection adapter
      *
-     * @var \ManiaLive\Database\Connection | null
+     * @var BillManagerDao
      */
-    private $db = null;
+    private $dao;
 
     /**
      * List of on going bills
@@ -46,29 +48,14 @@ class BillManager implements \ManiaLive\DedicatedApi\Callback\Listener
      * Creates a bill manager
      *
      * @param \Maniaplanet\DedicatedServer\Connection $connection connection to the dedicated server
-     * @param DbConnection $dbcon The database connection
-     * @param                                         $plugin     A plugin to have
      */
-    public function __construct(\Maniaplanet\DedicatedServer\Connection $connection, DbConnection $dbcon, $plugin)
+    public function __construct(\Maniaplanet\DedicatedServer\Connection $connection)
     {
-
         $this->connection = $connection;
         self::$instance = $this;
-        $this->db = $dbcon;
 
-        $pHandler = \ManiaLive\PluginHandler\PluginHandler::getInstance();
-
-        if (!$this->db->tableExists("exp_planet_transaction")) {
-            $q = "CREATE TABLE `exp_planet_transaction` (
-                    `transaction_id` MEDIUMINT( 9 ) NOT NULL AUTO_INCREMENT PRIMARY KEY ,
-                    `transaction_fromLogin` VARCHAR( 200 ) NOT NULL,
-                    `transaction_toLogin` VARCHAR( 200 ) NOT NULL,
-                    `transaction_plugin` VARCHAR( 200 ) NOT NULL DEFAULT 'unknown',
-                    `transaction_subject` VARCHAR( 200 ) NOT NULL DEFAULT 'unknown',
-                    `transaction_amount` MEDIUMINT( 4 ) DEFAULT '0'
-                ) CHARACTER SET utf8 COLLATE utf8_general_ci ENGINE = MYISAM ;";
-            $this->db->execute($q);
-        }
+        $this->dao = new BillManagerDao(Database::getConnection());
+        $this->dao->installSchema();
     }
 
     /**
@@ -125,15 +112,11 @@ class BillManager implements \ManiaLive\DedicatedApi\Callback\Listener
                 //Sucess :D
 
                 //Insert bill into database
-                $q = 'INSERT INTO `exp_planet_transaction` (`transaction_fromLogin`, `transaction_toLogin`, `transaction_plugin`
-                            ,`transaction_subject`, `transaction_amount`)
-                        VALUES(' . $this->db->quote($bill->getSourceLogin()) . ',
-                            ' . $this->db->quote($bill->getDestinationLogin()) . ',
-                            ' . $this->db->quote($bill->getPluginName()) . ',
-                            ' . $this->db->quote($bill->getSubject()) . ',
-                            ' . $this->db->quote($bill->getAmount()) . '
-                        )';
-                $this->db->execute($q);
+                try {
+                    $this->dao->addTransaction($bill->getSourceLogin(), $bill->getDestinationLogin(), $bill->getPluginName(), $bill->getSubject(), $bill->getAmount());
+                } catch (DatabaseException $e) {
+                    Console::println('[eXpansion] BillManager: bill ' . $billId . ' not saved: ' . $e->getMessage());
+                }
 
                 $bill->validate();
                 unset($this->bills[$billId]);
